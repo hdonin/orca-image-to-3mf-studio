@@ -1,0 +1,16 @@
+name: Publish to Orca Cloud
+on:
+  release:
+    types: [published]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package plugin (strictly .py + metadata.json only)
+        run: zip -j orca-image-to-3mf-studio.zip orca_image_to_3mf_studio_any.py metadata.json
+      - name: Upload to Orca Cloud
+        run: echo "Configure Orca Cloud OIDC publish step using orca-image-to-3mf-studio.zip"

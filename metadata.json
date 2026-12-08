@@ -1,0 +1,22 @@
+{
+  "name": "Orca Image to 3MF Studio",
+  "version": "1.0.0",
+  "author": "sevenlabs3d",
+  "description": "100% offline PNG/JPG/WebP/SVG to Multicolor .3MF studio for OrcaSlicer 2.5+: Face-Down AMS, Raised Relief, Single-Nozzle Color Swaps, Keychain Loops, Magnet Pockets, and Recessed/Embedded NFC Tag Cavities.",
+  "entry_point": "orca_image_to_3mf_studio_any.py",
+  "min_orcaslicer_version": "2.5.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "tags": [
+    "image-to-3mf",
+    "multicolor",
+    "ams",
+    "nfc",
+    "keychain",
+    "3mf",
+    "offline"
+  ]
+}

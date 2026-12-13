@@ -1,13 +1,11 @@
 # Orca Image to 3MF Studio
 
-100% offline **PNG / JPG / WebP / SVG → Multicolor `.3MF` & `.STL`** studio directly inside OrcaSlicer 2.5+. Pure Python + NumPy, zero uploads, zero ads, strictly **Low risk**.
+100% offline **PNG / JPG / WebP / SVG → Smooth Vector Multicolor `.3MF` & `.STL`** studio directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `edt` + `pillow`**, zero uploads, zero ads, strictly **Low risk**.
 
-## Key Features
-- **Perceptual Color Quantization (2–8 Colors):** Pure-NumPy K-Means++ with automatic background removal (alpha + corner flood-fill BG Cut) and speck cleanup (`mm²`).
-- **Match Loaded Orca Filaments:** 1-click snapping of image colors to the actual filament colors loaded in your open OrcaSlicer project.
-- **3 Print Modes:**
-  - **Face-Down AMS (Smooth PEI Top):** Mirrors X and lays color inlays flush on layer 1 for glass-smooth multicolor faces.
-  - **Raised Relief (AMS / ACE Pro):** Independent per-color heights on a watertight base.
-  - **Single-Nozzle Step Swaps:** Ascending color heights with automatic Pause / Color Swap layer numbers.
-- **NFC Tag & Magnet Pockets:** Presets for **25 mm / 30 mm NFC Stickers (Back Recess)**, **25 mm / 30 mm Embedded Sealed NFC Coins** (with automatic pause layer calculation), **6×2 / 8×3 / 10×2 mm Magnets**, and custom cavities.
-- **Keychain Loops & 0-Error Geometry:** Watertight top/left keychain rings and 0 open edges across all modes, localized in 7 languages (EN, PT, ES, DE, FR, ZH, JA).
+## Key Features (v1.1.0)
+- **C++ Smooth Vector Engine (`contourpy` + `shapely` + `manifold3d`):** Silky-smooth sub-pixel vector contours with topology-preserving polygon cleanup and mathematically watertight `0 open edges` 3D CSG booleans.
+- **1-Click Visual Recipe Presets:** Instant presets for **25mm NFC Keychain**, **Fridge Magnet 8×3mm**, **Raised Logo Badge**, and **Single-Nozzle Coaster**.
+- **Interactive Front / Back / 3D Preview + Safe Center:** Drag the keychain loop freely outside any edge, flip to the Back view to inspect NFC/Magnet clearance, orbit the offline 3D preview, or click **Safe Center** (Polylabel/EDT) to auto-place pockets at the widest interior point.
+- **Perceptual Color Quantization (2–20 Colors):** Chroma-aware K-Means++, Lanczos resampling (`pillow`), C++ `edt` fringe halo cleanup, and 1-click **Match Orca Filaments**.
+- **3 Print Modes:** **Face-Down AMS** (flush PEI inlays), **Raised Relief** (independent per-color heights), and **Single-Nozzle Step Swaps** (automatic pause/swap layers).
+- **Workflow & Ultrawide Polish:** Collapsible Advanced Settings, `Ctrl+Z` Undo, local saved presets (`localStorage`), live PLA weight/swap estimator, responsive `max-width: 1120px` HiDPI layout, and 7 languages (EN, PT, ES, DE, FR, ZH, JA).

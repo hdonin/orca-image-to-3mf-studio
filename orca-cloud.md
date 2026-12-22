@@ -1,11 +1,13 @@
 # Orca Image to 3MF Studio
 
-100% offline **PNG / JPG / WebP / SVG → Smooth Vector Multicolor `.3MF` & `.STL`** studio directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `edt` + `pillow`**, zero uploads, zero ads, strictly **Low risk**.
+Turn any PNG, JPG, WebP, or SVG logo or artwork into a watertight, multicolor `.3MF` or `.STL` keychain, fridge magnet, coaster, badge, or NFC tag directly inside OrcaSlicer 2.5+ — 100% offline.
 
-## Key Features (v1.1.0)
-- **C++ Smooth Vector Engine (`contourpy` + `shapely` + `manifold3d`):** Silky-smooth sub-pixel vector contours with topology-preserving polygon cleanup and mathematically watertight `0 open edges` 3D CSG booleans.
-- **1-Click Visual Recipe Presets:** Instant presets for **25mm NFC Keychain**, **Fridge Magnet 8×3mm**, **Raised Logo Badge**, and **Single-Nozzle Coaster**.
-- **Interactive Front / Back / 3D Preview + Safe Center:** Drag the keychain loop freely outside any edge, flip to the Back view to inspect NFC/Magnet clearance, orbit the offline 3D preview, or click **Safe Center** (Polylabel/EDT) to auto-place pockets at the widest interior point.
-- **Perceptual Color Quantization (2–20 Colors):** Chroma-aware K-Means++, Lanczos resampling (`pillow`), C++ `edt` fringe halo cleanup, and 1-click **Match Orca Filaments**.
-- **3 Print Modes:** **Face-Down AMS** (flush PEI inlays), **Raised Relief** (independent per-color heights), and **Single-Nozzle Step Swaps** (automatic pause/swap layers).
-- **Workflow & Ultrawide Polish:** Collapsible Advanced Settings, `Ctrl+Z` Undo, local saved presets (`localStorage`), live PLA weight/swap estimator, responsive `max-width: 1120px` HiDPI layout, and 7 languages (EN, PT, ES, DE, FR, ZH, JA).
+## Highlights
+- **1-Click Visual Recipes:** Jump straight into a **25 mm NFC Keychain**, **8×3 mm Fridge Magnet**, **55 mm Raised Logo Badge**, or **95 mm Single-Nozzle Coaster**, then customize every dimension and color.
+- **Smooth Vector-Grade Geometry:** Uses C++ Marching Squares contour tracing, polygon simplification, and true 3D CSG booleans to produce clean, smooth, watertight meshes with zero open edges — no jagged pixel stairs.
+- **Interactive Front, Back & 3D Preview:** Inspect your design from the front, back (NFC/magnet pocket), or in interactive 3D orbit view. Drag the external keychain loop and NFC/magnet pocket directly on the canvas, snap pockets to the widest safe interior point with one click, and undo with `Ctrl+Z`.
+- **Smart Color Quantization & Filament Matching:** Extract 2 to 20 clean colors with automatic background removal, speck cleanup, and 1-click matching to your active OrcaSlicer filaments.
+- **Flexible Print Modes & Backing Shapes:** Choose **Face-Down AMS** (glass-smooth PEI top face), **Raised Relief**, or **Single-Nozzle Step Swaps** (with automatic layer-pause heights), combined with **Contour Outline**, **Rounded Rectangle Plaque**, **Circle / Coin Badge**, or **Exact Silhouette** bases.
+- **NFC Tag & Magnet Pockets:** Built-in presets for 25 mm / 30 mm NFC stickers (back recess with snap-fit cap or sealed embedded cavity) and 6×2 mm, 8×3 mm, or 10×2 mm magnets, plus custom pocket sizing.
+- **Seamless AMS / ACE Pro `.3MF` Export:** Exports directly in memory with zero permission pop-ups while automatically syncing your active OrcaSlicer printer, process, and multicolor filament presets.
+- **Adaptive Theme & 7 Languages:** Automatically matches OrcaSlicer's Light or Dark theme with full support for English, Português, Español, Deutsch, Français, 中文, and 日本語.

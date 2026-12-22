@@ -1,11 +1,18 @@
-# Orca Image to 3MF Studio
+# Orca Image to 3MF Studio v1.2.0
 
-100% offline **PNG / JPG / WebP / SVG → Smooth Vector Multicolor `.3MF` & `.STL`** studio directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `edt` + `pillow`**, zero uploads, zero ads, strictly **Low risk**.
+Turn any **PNG, JPG, WebP, or SVG** logo or artwork into a watertight, multicolor `.3MF` or `.STL` keychain, fridge magnet, coaster, badge, or NFC tag directly inside **OrcaSlicer 2.5+** — 100% offline.
 
-## Key Features (v1.1.0)
-- **C++ Smooth Vector Engine (`contourpy` + `shapely` + `manifold3d`):** Silky-smooth sub-pixel vector contours with topology-preserving polygon cleanup and mathematically watertight `0 open edges` 3D CSG booleans.
-- **1-Click Visual Recipe Presets:** Instant presets for **25mm NFC Keychain**, **Fridge Magnet 8×3mm**, **Raised Logo Badge**, and **Single-Nozzle Coaster**.
-- **Interactive Front / Back / 3D Preview + Safe Center:** Drag the keychain loop freely outside any edge, flip to the Back view to inspect NFC/Magnet clearance, orbit the offline 3D preview, or click **Safe Center** (Polylabel/EDT) to auto-place pockets at the widest interior point.
-- **Perceptual Color Quantization (2–20 Colors):** Chroma-aware K-Means++, Lanczos resampling (`pillow`), C++ `edt` fringe halo cleanup, and 1-click **Match Orca Filaments**.
-- **3 Print Modes:** **Face-Down AMS** (flush PEI inlays), **Raised Relief** (independent per-color heights), and **Single-Nozzle Step Swaps** (automatic pause/swap layers).
-- **Workflow & Ultrawide Polish:** Collapsible Advanced Settings, `Ctrl+Z` Undo, local saved presets (`localStorage`), live PLA weight/swap estimator, responsive `max-width: 1120px` HiDPI layout, and 7 languages (EN, PT, ES, DE, FR, ZH, JA).
+## Features
+- **1-Click Quick Recipes:** 25 mm NFC Keychain, 8×3 mm Fridge Magnet, 55 mm Raised Logo Badge, and 95 mm Single-Nozzle Coaster.
+- **Vector-Smooth Watertight Meshes:** C++ Marching Squares contour tracing + Shapely polygon validation & Polylabel safe centering + `manifold3d` 3D CSG booleans (`0` open edges).
+- **Interactive 2D Front/Back & 3D Preview:** Drag-and-drop keychain loop and NFC/magnet pocket placement, 1-click Safe Center, and `Ctrl+Z` undo.
+- **Multicolor AMS / ACE Pro & Single-Nozzle Support:** Face-Down AMS, Raised Relief, and Single-Nozzle Step Swaps with automatic pause-layer guidance.
+- **Live OrcaSlicer Preset Preservation:** Clones your active printer and process settings into exported `.3MF` files while mapping your selected filament colors automatically.
+- **Adaptive Light/Dark Theme & 7 Languages:** Automatic Light/Dark theme detection with EN, PT, ES, DE, FR, ZH, and JA localization.
+
+## Repository
+- GitHub: https://github.com/hdonin/orca-image-to-3mf-studio
+- Author: **SevenLabs 3D** (`@sevenlabs3d`)
+
+## License
+MIT License

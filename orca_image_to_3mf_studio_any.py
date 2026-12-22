@@ -5,10 +5,10 @@
 # name = "Orca Image to 3MF Studio"
 # description = "100% offline PNG/JPG/WebP/SVG to smooth vector multicolor .3MF/.STL studio powered by manifold3d, contourpy, shapely, edt & pillow: 1-click recipes, Front/Back & 3D preview, Face-Down AMS, Relief, Single-Nozzle swaps, Contour/Plaque/Circle backing, external drag Keychain Loop & NFC/Magnet pockets."
 # author = "sevenlabs3d"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 """
-Orca Image to 3MF Studio — v1.1.0 (by sevenlabs3d)
+Orca Image to 3MF Studio — v1.2.0 (by sevenlabs3d)
 
 100% Offline Vector-Smooth Multicolor .3MF / .STL Studio powered by:
 - manifold3d (true 3D CSG booleans, 0 open edges mathematically)
@@ -23,9 +23,14 @@ import base64
 import collections
 import io
 import json
+import html as _html
 import math
+import re
 import struct
 import time
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -35,6 +40,7 @@ except ImportError:
     orca = None
 
 import numpy as np
+import numpy.ma  # noqa: F401 (preload for contourpy zero-audit-hook runtime)
 
 try:
     import manifold3d as m3d
@@ -65,7 +71,7 @@ try:
 except ImportError:
     PILImage = None
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_NAME = "Orca Image to 3MF Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -150,23 +156,42 @@ class SmoothVectorizer:
                 continue
             # contourpy returns (x=col, y=row) on padded grid; remove 1px pad & flip Y to Y-up mm
             poly = [((float(x) - 0.5) * s, (h_f - (float(y) - 0.5)) * s) for x, y in pts]
-            # Check orientation: probe a point slightly inside; contourpy keeps consistent winding,
-            # ensure outer contours are CCW (+area) and holes CW (-area) via mask sample near centroid/edge
+            # Ensure foreground (m==True) is strictly on the LEFT of directed edges:
+            # CCW (+area) for outer boundaries, CW (-area) for holes — required by manifold3d FillRule.Positive.
             if len(poly) >= 3:
-                # Test pixel just to the left of first directed edge (in Y-up, left = interior for CCW)
-                x0, y0 = poly[0]
-                x1, y1 = poly[1]
-                dx, dy = x1 - x0, y1 - y0
-                dlen = math.hypot(dx, dy)
-                if dlen > 1e-6:
+                n_p = len(poly)
+                axis_idx = [
+                    i for i in range(n_p)
+                    if abs(poly[(i + 1) % n_p][0] - poly[i][0]) < 1e-5
+                    or abs(poly[(i + 1) % n_p][1] - poly[i][1]) < 1e-5
+                ]
+                cand = axis_idx if axis_idx else list(range(n_p))
+                step = max(1, len(cand) // 24)
+                left_hits = 0
+                right_hits = 0
+                for i in cand[::step]:
+                    x0, y0 = poly[i]
+                    x1, y1 = poly[(i + 1) % n_p]
+                    dx, dy = x1 - x0, y1 - y0
+                    dlen = math.hypot(dx, dy)
+                    if dlen < 1e-6:
+                        continue
                     nx_in, ny_in = -dy / dlen, dx / dlen
-                    mx = 0.5 * (x0 + x1) + nx_in * (0.25 * s)
-                    my = 0.5 * (y0 + y1) + ny_in * (0.25 * s)
-                    col = int(math.floor(mx / s))
-                    row = int(math.floor(h_f - my / s))
-                    inside = (0 <= row < h and 0 <= col < w and bool(m[row, col]))
-                    if not inside:
-                        poly.reverse()
+                    # Probe 0.5*s to left and right of edge midpoint (lands dead-center in adjacent pixel)
+                    lx = 0.5 * (x0 + x1) + nx_in * (0.5 * s)
+                    ly = 0.5 * (y0 + y1) + ny_in * (0.5 * s)
+                    rx = 0.5 * (x0 + x1) - nx_in * (0.5 * s)
+                    ry = 0.5 * (y0 + y1) - ny_in * (0.5 * s)
+                    lc, lr = int(math.floor(lx / s)), int(math.floor(h_f - ly / s))
+                    rc, rr = int(math.floor(rx / s)), int(math.floor(h_f - ry / s))
+                    l_in = (0 <= lr < h and 0 <= lc < w and bool(m[lr, lc]))
+                    r_in = (0 <= rr < h and 0 <= rc < w and bool(m[rr, rc]))
+                    if l_in and not r_in:
+                        left_hits += 1
+                    elif r_in and not l_in:
+                        right_hits += 1
+                if right_hits > left_hits:
+                    poly.reverse()
                 loops.append(poly)
         return loops
 
@@ -640,7 +665,13 @@ class Image3MFEngine:
     def _cs_from_polys(polys: List[List[Pt2]]) -> Any:
         if not polys or m3d is None:
             return None
-        return m3d.CrossSection(polys)
+        fill_eo = getattr(getattr(m3d, "FillRule", None), "EvenOdd", None)
+        cs = m3d.CrossSection(polys, fill_eo) if fill_eo is not None else m3d.CrossSection(polys)
+        if cs.is_empty():
+            # Last-resort flip if winding was inverted
+            flipped = [list(reversed(p)) for p in polys]
+            cs = m3d.CrossSection(flipped, fill_eo) if fill_eo is not None else m3d.CrossSection(flipped)
+        return cs
 
     @staticmethod
     def _cs_offset(cs: Any, delta_mm: float) -> Any:
@@ -852,6 +883,18 @@ class Image3MFEngine:
                 total_open_edges += FallbackGridMesher.count_open_edges(t)
                 parts.append({"name": f"Color_{ci + 1}_{colors_hex[ci].lstrip('#')}", "hex": colors_hex[ci], "verts": v, "tris": t, "color_idx": ci})
 
+        if not parts:
+            v_b, t_b = FallbackGridMesher.extrude_mask(work_fg, 0.0, base_h, px_mm)
+            total_open_edges += FallbackGridMesher.count_open_edges(t_b)
+            parts.append({"name": f"Base_{colors_hex[b_idx].lstrip('#')}", "hex": colors_hex[b_idx], "verts": v_b, "tris": t_b, "color_idx": b_idx})
+            for ci in range(n_cols):
+                cm = work_lbl == ci
+                if not np.any(cm):
+                    continue
+                v, t = FallbackGridMesher.extrude_mask(cm, base_h, base_h + 0.8, px_mm)
+                total_open_edges += FallbackGridMesher.count_open_edges(t)
+                parts.append({"name": f"Color_{ci + 1}_{colors_hex[ci].lstrip('#')}", "hex": colors_hex[ci], "verts": v, "tris": t, "color_idx": ci})
+
         all_v = [pt["verts"] for pt in parts if len(pt["verts"])]
         if all_v:
             cat = np.concatenate(all_v, axis=0)
@@ -881,16 +924,112 @@ class Image3MFEngine:
         }
 
     @staticmethod
+    def _normalize_hex(hx: str, fallback: str = "#FFFFFF") -> str:
+        s = str(hx or "").strip().upper()
+        if not s.startswith("#"):
+            s = "#" + s
+        return s[:7] if re.fullmatch(r"#[0-9A-F]{6}", s[:7]) else fallback
+
+    @staticmethod
+    def _build_live_project_settings(palette_list: Sequence[str]) -> Optional[str]:
+        if not orca or not hasattr(orca, "host") or not hasattr(orca.host, "preset_bundle"):
+            return None
+        try:
+            bundle = orca.host.preset_bundle()
+            if bundle is None:
+                return None
+            clean_pal = [Image3MFEngine._normalize_hex(c) for c in palette_list] or ["#FFFFFF"]
+            n_col = max(1, len(clean_pal))
+            fil_names = list(bundle.current_filament_preset_names() or [])
+            orig_fil_n = len(fil_names)
+            target_n = max(orig_fil_n, n_col)
+            _PER_FIL_PREFIXES = (
+                "filament_", "hot_plate_", "cool_plate_", "eng_plate_", "textured_plate_",
+                "nozzle_temperature", "fan_", "overhang_fan_", "close_fan_", "full_fan_",
+                "slow_down_", "reduce_fan_", "additional_cooling_", "pressure_advance",
+                "enable_pressure_advance", "activate_air_filtration", "during_print_exhaust_",
+                "complete_print_exhaust_", "chamber_temperature", "default_filament_",
+                "compatible_printers", "supertack_plate_",
+            )
+            _PER_FIL_EXACT = ("temperature_vitrification", "required_nozzle_HRC")
+
+            def _is_per_fil(key: str) -> bool:
+                return key.startswith(_PER_FIL_PREFIXES) or key in _PER_FIL_EXACT
+
+            def _pad_str_vec(s: str, cur_n: int, want_n: int) -> str:
+                if want_n <= cur_n or cur_n <= 0:
+                    return s
+                for sep in (";", ","):
+                    parts = s.split(sep)
+                    if len(parts) == cur_n:
+                        return sep.join(parts + [parts[-1]] * (want_n - cur_n))
+                return s
+
+            cfg: Dict[str, Any] = {}
+            for k in (bundle.full_config_keys() or []):
+                try:
+                    v = bundle.full_config_value(k)
+                except Exception:
+                    continue
+                if v is None:
+                    continue
+                if isinstance(v, (list, tuple)):
+                    lst = [str(x) for x in v]
+                    if orig_fil_n > 0 and len(lst) == orig_fil_n and _is_per_fil(k):
+                        lst = lst + [lst[-1]] * max(0, target_n - len(lst))
+                    cfg[k] = lst
+                elif isinstance(v, bool):
+                    cfg[k] = "1" if v else "0"
+                else:
+                    sv = str(v)
+                    if target_n > orig_fil_n > 0 and _is_per_fil(k):
+                        sv = _pad_str_vec(sv, orig_fil_n, target_n)
+                    cfg[k] = sv
+
+            existing_cols = cfg.get("filament_colour")
+            if isinstance(existing_cols, list) and len(existing_cols) >= target_n:
+                final_cols = list(existing_cols[:target_n])
+            else:
+                final_cols = [clean_pal[i % n_col] for i in range(target_n)]
+            for idx, hx in enumerate(clean_pal):
+                final_cols[idx] = hx
+            cfg["filament_colour"] = final_cols
+
+            if fil_names:
+                padded_names = list(fil_names) + [fil_names[-1]] * max(0, target_n - len(fil_names))
+                cfg["filament_settings_id"] = padded_names[:target_n]
+            try:
+                prn = bundle.current_printer_preset()
+                if prn and getattr(prn, "name", ""):
+                    cfg["printer_settings_id"] = str(prn.name)
+            except Exception:
+                pass
+            try:
+                proc = bundle.current_process_preset()
+                if proc and getattr(proc, "name", ""):
+                    cfg["print_settings_id"] = str(proc.name)
+            except Exception:
+                pass
+            if "filament_multi_colour" in cfg:
+                cfg["filament_multi_colour"] = ";".join(final_cols)
+
+            return json.dumps(cfg, indent=4, ensure_ascii=False)
+        except Exception:
+            return None
+
+    @staticmethod
     def export_3mf_bytes(model_data: Dict[str, Any], colors_hex: Sequence[str], title: str = "Image3MF") -> bytes:
         parts = model_data.get("parts") or []
-        palette_list = list(colors_hex)
+        palette_list = [Image3MFEngine._normalize_hex(c) for c in colors_hex]
         for pt in parts:
-            if pt["hex"] not in palette_list:
-                palette_list.append(pt["hex"])
-        color_xml_lines = [f'      <m:color color="{hx.upper()}FF" />' for hx in palette_list]
+            hx = Image3MFEngine._normalize_hex(pt["hex"])
+            if hx not in palette_list:
+                palette_list.append(hx)
+        color_xml_lines = [f'      <m:color color="{hx}FF" />' for hx in palette_list]
         obj_xml_blocks = []
         comp_xml_lines = []
         ms_parts_lines = []
+        safe_title = _html.escape(str(title or "Image3MF"), quote=True)
 
         next_id = 2
         for pt in parts:
@@ -898,25 +1037,29 @@ class Image3MFEngine:
             if len(t) == 0:
                 continue
             oid = next_id; next_id += 1
-            ext_id = (palette_list.index(pt["hex"]) + 1) if pt["hex"] in palette_list else 1
+            hx = Image3MFEngine._normalize_hex(pt["hex"])
+            ext_id = (palette_list.index(hx) + 1) if hx in palette_list else 1
+            safe_name = _html.escape(str(pt["name"]), quote=True)
             v_l = [f'          <vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}" />' for x, y, z in v]
             t_l = [f'          <triangle v1="{int(a)}" v2="{int(b)}" v3="{int(c)}" pid="1" p1="{ext_id - 1}" />' for a, b, c in t]
             obj_xml_blocks.append(
-                f'    <object id="{oid}" name="{pt["name"]}" type="model">\n'
+                f'    <object id="{oid}" name="{safe_name}" type="model">\n'
                 f'      <mesh>\n        <vertices>\n' + "\n".join(v_l) + '\n        </vertices>\n'
                 f'        <triangles>\n' + "\n".join(t_l) + '\n        </triangles>\n      </mesh>\n    </object>'
             )
             comp_xml_lines.append(f'        <component objectid="{oid}" />')
             ms_parts_lines.append(
                 f'    <part id="{oid}" subtype="normal_part">\n'
-                f'      <metadata key="name" value="{pt["name"]}"/>\n'
+                f'      <metadata key="name" value="{safe_name}"/>\n'
                 f'      <metadata key="extruder" value="{ext_id}"/>\n'
                 f'    </part>'
             )
 
+        if not comp_xml_lines:
+            raise ValueError("No valid 3D triangles generated — try adjusting Detail or Remove Background.")
         asm_id = next_id
         obj_xml_blocks.append(
-            f'    <object id="{asm_id}" name="{title}" type="model">\n'
+            f'    <object id="{asm_id}" name="{safe_title}" type="model">\n'
             f'      <components>\n' + "\n".join(comp_xml_lines) + '\n      </components>\n    </object>'
         )
         model_xml = (
@@ -925,15 +1068,17 @@ class Image3MFEngine:
             'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
             '  <resources>\n    <m:colorgroup id="1">\n' + "\n".join(color_xml_lines) + '\n    </m:colorgroup>\n'
             + "\n".join(obj_xml_blocks) + '\n  </resources>\n'
-            f'  <build><item objectid="{asm_id}" /></build>\n</model>\n'
+            f'  <build><item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 0 0 0" /></build>\n</model>\n'
         )
         ms_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
-            f'  <object id="{asm_id}">\n    <metadata key="name" value="{title}"/>\n'
+            f'  <object id="{asm_id}">\n    <metadata key="name" value="{safe_title}"/>\n'
             + "\n".join(ms_parts_lines) + '\n  </object>\n</config>\n'
         )
         ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="text/xml"/></Types>'
         rels_xml = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'
+
+        proj_cfg = Image3MFEngine._build_live_project_settings(palette_list)
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -941,6 +1086,8 @@ class Image3MFEngine:
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
             zf.writestr("Metadata/model_settings.config", ms_xml)
+            if proj_cfg:
+                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -982,17 +1129,28 @@ def detect_host_lang() -> str:
 def read_orca_filaments() -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     try:
-        if orca and hasattr(orca, "host") and hasattr(orca.host, "preset"):
-            fp = getattr(orca.host.preset, "filament", None)
-            if fp and hasattr(fp, "get_value"):
-                cols = fp.get_value("filament_colour") or []
-                types = fp.get_value("filament_type") or []
-                if isinstance(cols, str): cols = [cols]
-                if isinstance(types, str): types = [types]
-                for i, c in enumerate(cols):
-                    hx = str(c or "#FFFFFF").strip()
-                    if not hx.startswith("#"): hx = "#" + hx
-                    out.append({"slot": str(i + 1), "hex": hx[:7].upper(), "type": str(types[i] if i < len(types) else "PLA")})
+        if orca and hasattr(orca, "host"):
+            cols: Any = None
+            types: Any = None
+            if hasattr(orca.host, "preset_bundle"):
+                bundle = orca.host.preset_bundle()
+                if bundle is not None:
+                    cols = bundle.full_config_value("filament_colour")
+                    types = bundle.full_config_value("filament_type")
+            if not cols and hasattr(orca.host, "preset"):
+                fp = getattr(orca.host.preset, "filament", None)
+                if fp and hasattr(fp, "get_value"):
+                    cols = fp.get_value("filament_colour")
+                    types = fp.get_value("filament_type")
+            if isinstance(cols, str):
+                cols = [x.strip() for x in re.split(r"[;,]", cols) if x.strip()]
+            if isinstance(types, str):
+                types = [x.strip() for x in re.split(r"[;,]", types) if x.strip()]
+            cols = list(cols or [])
+            types = list(types or [])
+            for i, c in enumerate(cols):
+                hx = Image3MFEngine._normalize_hex(str(c or "#FFFFFF"))
+                out.append({"slot": str(i + 1), "hex": hx, "type": str(types[i] if i < len(types) else "PLA")})
     except Exception:
         pass
     return out
@@ -1155,52 +1313,79 @@ class Image3MFController:
 PANEL_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orca Image to 3MF Studio</title>
 <style>
-:root{color-scheme:dark;--im-bg:#0b1120;--im-card:#111a2e;--im-border:#23314d;--im-fg:#f1f5f9;--im-muted:#94a3b8;--accent:#06b6d4;}
+:root{
+  color-scheme:dark;
+  --im-bg:#0b1120;--im-card:#111a2e;--im-surf:#0f172a;--im-surf-hi:#13233b;
+  --im-btn-sec:#1e293b;--im-border:#23314d;--im-border-soft:#1e293b;
+  --im-fg:#f1f5f9;--im-fg-strong:#f8fafc;--im-muted:#94a3b8;
+  --accent:#06b6d4;--accent-hi:#22d3ee;--accent-bg:#083344;--accent-bd:#0e7490;
+  --prev-bg:#020617;--check-a:#475569;--check-b:#334155;
+  --ok-bg:#052e16;--ok-bd:#15803d;--ok-fg:#bbf7d0;
+  --err-bg:#450a0a;--err-bd:#b91c1c;--err-fg:#fecaca;
+  --warn-bg:#451a03;--warn-bd:#d97706;--warn-fg:#fde68a;
+  --info-bg:#082f49;--info-bd:#0284c7;--info-fg:#bae6fd;
+}
+@media (prefers-color-scheme: light) {
+  :root{
+    color-scheme:light;
+    --im-bg:#f6f8fa;--im-card:#ffffff;--im-surf:#f8fafc;--im-surf-hi:#eff6ff;
+    --im-btn-sec:#f1f5f9;--im-border:#d0d7de;--im-border-soft:#e2e8f0;
+    --im-fg:#1f2328;--im-fg-strong:#0f172a;--im-muted:#57606a;
+    --accent:#0284c7;--accent-hi:#0369a1;--accent-bg:#e0f2fe;--accent-bd:#7dd3fc;
+    --prev-bg:#eef2f6;--check-a:#e2e8f0;--check-b:#cbd5e1;
+    --ok-bg:#dcfce7;--ok-bd:#16a34a;--ok-fg:#14532d;
+    --err-bg:#fee2e2;--err-bd:#dc2626;--err-fg:#7f1d1d;
+    --warn-bg:#fef3c7;--warn-bd:#d97706;--warn-fg:#78350f;
+    --info-bg:#e0f2fe;--info-bd:#0284c7;--info-fg:#0c4a6e;
+  }
+}
 *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
-html,body{margin:0;padding:10px;background:#0b1120 !important;color:#f1f5f9 !important;font-size:12px;line-height:1.4;}
+html,body{margin:0;padding:10px;background:var(--im-bg);color:var(--im-fg);font-size:12px;line-height:1.4;}
 .app-shell{width:100%;max-width:1120px;margin:0 auto;}
 .hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;flex-wrap:wrap;}
-.hdr h1{margin:0;font-size:14px;font-weight:800;color:#f8fafc !important;}
-.badge{font-size:10px;padding:2px 7px;border-radius:99px;background:#083344 !important;color:#22d3ee !important;border:1px solid #0e7490;font-weight:700;}
-select,input[type=number],input[type=text]{background:#0f172a !important;color:#f1f5f9 !important;border:1px solid #23314d !important;border-radius:6px;padding:5px 7px;font-size:11.5px;width:100%;}
-select option{background:#0f172a !important;color:#f1f5f9 !important;}
-.card{background:var(--im-card) !important;border:1px solid var(--im-border) !important;border-radius:9px;padding:9px;margin-bottom:8px;}
-.card-t{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.4px;color:var(--accent) !important;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
+.hdr h1{margin:0;font-size:14px;font-weight:800;color:var(--im-fg-strong);}
+.badge{font-size:10px;padding:2px 7px;border-radius:99px;background:var(--accent-bg);color:var(--accent-hi);border:1px solid var(--accent-bd);font-weight:700;}
+select,input[type=number],input[type=text]{background:var(--im-surf);color:var(--im-fg);border:1px solid var(--im-border);border-radius:6px;padding:5px 7px;font-size:11.5px;width:100%;}
+select option{background:var(--im-card);color:var(--im-fg);}
+.card{background:var(--im-card);border:1px solid var(--im-border);border-radius:9px;padding:9px;margin-bottom:8px;}
+.card-t{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.4px;color:var(--accent);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
 .recipes{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin-bottom:8px;}
-.rcp-btn{background:#0f172a !important;color:#e2e8f0 !important;border:1px solid #23314d !important;border-radius:8px;padding:7px 8px;text-align:left;cursor:pointer;transition:border-color .15s,background .15s;}
-.rcp-btn:hover,.rcp-btn.active{border-color:#06b6d4 !important;background:#13233b !important;}
-.rcp-btn b{display:block;font-size:11.5px;color:#f8fafc !important;}
-.rcp-btn span{display:block;font-size:10px;color:#94a3b8 !important;margin-top:1px;}
-.drop{border:1.5px dashed #38bdf8;border-radius:8px;padding:9px;text-align:center;cursor:pointer;background:#0f172a !important;color:#e2e8f0 !important;}
-.drop:hover{border-color:#22d3ee;background:#132038 !important;}
+.rcp-btn{background:var(--im-card);color:var(--im-fg);border:1px solid var(--im-border);border-radius:8px;padding:7px 8px;text-align:left;cursor:pointer;transition:border-color .15s,background .15s;}
+.rcp-btn:hover,.rcp-btn.active{border-color:var(--accent);background:var(--im-surf-hi);}
+.rcp-btn b{display:block;font-size:11.5px;color:var(--im-fg-strong);}
+.rcp-btn span{display:block;font-size:10px;color:var(--im-muted);margin-top:1px;}
+.drop{border:1.5px dashed var(--accent);border-radius:8px;padding:9px;text-align:center;cursor:pointer;background:var(--im-surf);color:var(--im-fg);}
+.drop:hover{border-color:var(--accent-hi);background:var(--im-surf-hi);}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:6px;}
 .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px;}
-label.lbl{display:block;font-size:10.5px;color:var(--im-muted) !important;margin-bottom:3px;font-weight:600;}
+label.lbl{display:block;font-size:10.5px;color:var(--im-muted);margin-bottom:3px;font-weight:600;}
 .prev-wrap{display:grid;grid-template-columns:1fr 1.7fr;gap:8px;margin-top:7px;}
 @media(max-width:520px){.prev-wrap{grid-template-columns:1fr;}}
-.prev-box{background:#020617 !important;border:1px solid var(--im-border);border-radius:7px;padding:6px;text-align:center;position:relative;}
-.prev-box span.cap{display:block;font-size:10px;color:var(--im-muted) !important;margin-bottom:4px;}
-canvas{max-width:100%;border-radius:6px;background:repeating-conic-gradient(#475569 0% 25%,#334155 0% 50%) 50%/12px 12px;display:block;margin:0 auto;}
+.prev-box{background:var(--prev-bg);border:1px solid var(--im-border);border-radius:7px;padding:6px;text-align:center;position:relative;}
+.prev-box span.cap{display:block;font-size:10px;color:var(--im-muted);margin-bottom:4px;}
+canvas{max-width:100%;border-radius:6px;background:repeating-conic-gradient(var(--check-a) 0% 25%,var(--check-b) 0% 50%) 50%/12px 12px;display:block;margin:0 auto;}
 #origCanvas{height:185px;object-fit:contain;}
 #quantCanvas{width:100%;height:clamp(210px,26vh,280px);cursor:grab;touch-action:none;}
 .view-bar{display:flex;gap:4px;justify-content:center;margin-bottom:5px;flex-wrap:wrap;}
-.pill{background:#0f172a !important;color:#cbd5e1 !important;border:1px solid #23314d !important;border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:700;cursor:pointer;}
-.pill.active{background:#083344 !important;color:#22d3ee !important;border-color:#06b6d4 !important;}
+.pill{background:var(--im-surf);color:var(--im-fg);border:1px solid var(--im-border);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:700;cursor:pointer;}
+.pill.active{background:var(--accent-bg);color:var(--accent-hi);border-color:var(--accent);}
 .btn{border:0;border-radius:7px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:5px;}
-.btn-pri{background:linear-gradient(135deg,#06b6d4,#0ea5e9) !important;color:#041c2c !important;width:100%;}
-.btn-sec{background:#1e293b !important;color:#f1f5f9 !important;border:1px solid var(--im-border) !important;font-size:11px;padding:5px 8px;}
-.col-row{display:grid;grid-template-columns:28px 1fr 64px 28px;gap:5px;align-items:center;margin-bottom:4px;background:#0f172a !important;padding:4px 6px;border-radius:6px;border:1px solid #1e293b;color:#e2e8f0 !important;}
+.btn-pri{background:linear-gradient(135deg,#06b6d4,#0284c7);color:#ffffff;width:100%;}
+.btn-sec{background:var(--im-btn-sec);color:var(--im-fg);border:1px solid var(--im-border);font-size:11px;padding:5px 8px;}
+.col-row{display:grid;grid-template-columns:28px 1fr 64px 28px;gap:5px;align-items:center;margin-bottom:4px;background:var(--im-surf);padding:4px 6px;border-radius:6px;border:1px solid var(--im-border-soft);color:var(--im-fg);}
 input[type=color]{width:26px;height:24px;border:0;padding:0;background:none;cursor:pointer;}
-.chk{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:3px;color:#e2e8f0 !important;}
-details.adv{margin-top:6px;border:1px solid #1e293b;border-radius:7px;padding:6px 8px;background:#0f172a !important;}
-details.adv summary{cursor:pointer;font-size:11px;font-weight:700;color:#38bdf8 !important;user-select:none;}
+.chk{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:3px;color:var(--im-fg);}
+details.adv{margin-top:6px;border:1px solid var(--im-border-soft);border-radius:7px;padding:6px 8px;background:var(--im-surf);}
+details.adv summary{cursor:pointer;font-size:11px;font-weight:700;color:var(--accent-hi);user-select:none;}
 details.adv[open] summary{margin-bottom:7px;}
-.est-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;background:#0f172a !important;border:1px solid #23314d;border-radius:8px;padding:6px 9px;margin-bottom:7px;font-size:11px;color:#cbd5e1 !important;}
-.est-chip{background:#1e293b;border-radius:6px;padding:2px 7px;font-weight:700;color:#e2e8f0 !important;}
-.est-chip.ok{background:#052e16;color:#86efac !important;border:1px solid #166534;}
+.est-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;background:var(--im-card);border:1px solid var(--im-border);border-radius:8px;padding:6px 9px;margin-bottom:7px;font-size:11px;color:var(--im-fg);}
+.est-chip{background:var(--im-btn-sec);border-radius:6px;padding:2px 7px;font-weight:700;color:var(--im-fg);}
+.est-chip.ok{background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-bd);}
 .status{padding:7px 9px;border-radius:7px;font-size:11px;margin-top:7px;display:none;line-height:1.45;}
-.status.ok{display:block;background:#052e16;border:1px solid #15803d;color:#bbf7d0 !important;}
-.status.err{display:block;background:#450a0a;border:1px solid #b91c1c;color:#fecaca !important;}
+.status.ok{display:block;background:var(--ok-bg);border:1px solid var(--ok-bd);color:var(--ok-fg);}
+.status.err{display:block;background:var(--err-bg);border:1px solid var(--err-bd);color:var(--err-fg);}
+.warn-box{display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:var(--warn-bg);border:1px solid var(--warn-bd);color:var(--warn-fg);font-size:10.5px;}
+.info-box{display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:var(--info-bg);border:1px solid var(--info-bd);color:var(--info-fg);font-size:10.5px;}
 </style></head><body>
 <div class="app-shell">
 <div class="hdr">
@@ -1230,7 +1415,7 @@ details.adv[open] summary{margin-bottom:7px;}
   </div>
   <div class="drop" id="dropZone">
     <strong data-i18n="drop_t">Drop PNG / JPG / WebP / SVG or click to browse</strong>
-    <div style="font-size:10px;color:#94a3b8;margin-top:2px;" data-i18n="drop_s">C++ Marching Squares + Shapely + manifold3d CSG · 100% offline</div>
+    <div style="font-size:10px;color:var(--im-muted);margin-top:2px;" data-i18n="drop_s">C++ Marching Squares + Shapely + manifold3d CSG · 100% offline</div>
     <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none;">
   </div>
   <div class="prev-wrap">
@@ -1246,7 +1431,7 @@ details.adv[open] summary{margin-bottom:7px;}
       </div>
       <canvas id="quantCanvas" width="440" height="230"></canvas>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;gap:4px;flex-wrap:wrap;">
-        <span style="font-size:10px;color:#38bdf8;" id="dragHint">Drag blue ring outside edge &amp; amber NFC pocket (Ctrl+Z undo)</span>
+        <span style="font-size:10px;color:var(--accent-hi);" id="dragHint">Drag blue ring outside edge &amp; amber NFC pocket (Ctrl+Z undo)</span>
         <div style="display:flex;gap:4px;">
           <button type="button" class="btn btn-sec" id="btnUndoDrag" style="padding:2px 7px;font-size:10px;">↩️ Undo</button>
           <button type="button" class="btn btn-sec" id="btnSafeNfc" style="padding:2px 7px;font-size:10px;" title="Auto-center NFC/Magnet at widest interior point">🎯 Safe Center</button>
@@ -1266,8 +1451,8 @@ details.adv[open] summary{margin-bottom:7px;}
     <div><label class="lbl" data-i18n="lbl_ncolors">Colors (2-20)</label><input type="number" id="nColors" min="2" max="20" value="3"></div>
     <label class="chk" style="margin-top:18px;"><input type="checkbox" id="chkRemoveBg" checked> <span data-i18n="lbl_rmbg">Auto-remove background</span></label>
   </div>
-  <div id="colorWarn" style="display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:#451a03;border:1px solid #d97706;color:#fde68a;font-size:10.5px;"></div>
-  <div id="photoTip" style="display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:#082f49;border:1px solid #0284c7;color:#bae6fd;font-size:10.5px;"></div>
+  <div id="colorWarn" class="warn-box"></div>
+  <div id="photoTip" class="info-box"></div>
   <div id="colorList" style="margin-top:6px;"></div>
   <details class="adv">
     <summary>⚙️ Advanced Quantization (Detail, Specks &amp; BG Tolerance)</summary>

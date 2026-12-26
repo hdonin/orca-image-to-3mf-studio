@@ -11,3 +11,7 @@ Turn any PNG, JPG, WebP, or SVG logo or artwork into a watertight, multicolor `.
 - **NFC Tag & Magnet Pockets:** Built-in presets for 25 mm / 30 mm NFC stickers (back recess with snap-fit cap or sealed embedded cavity) and 6×2 mm, 8×3 mm, or 10×2 mm magnets, plus custom pocket sizing.
 - **Seamless AMS / ACE Pro `.3MF` Export:** Exports directly in memory with zero permission pop-ups while automatically syncing your active OrcaSlicer printer, process, and multicolor filament presets.
 - **Adaptive Theme & 7 Languages:** Automatically matches OrcaSlicer's Light or Dark theme with full support for English, Português, Español, Deutsch, Français, 中文, and 日本語.
+
+---
+
+☕ **Enjoying SevenLabs 3D plugins?** Support ongoing free updates and new tools on [Ko-fi](https://ko-fi.com/sevenlabs3d).

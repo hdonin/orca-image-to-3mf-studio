@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1 (2026-12-25)
+- **Security Dependency Updates:** Pinned `pillow>=13.0.0` to include upstream image-decoding security fixes and pinned `manifold3d<4` for stable boolean geometry compatibility.
+- **CI Dependency Sync:** Synchronized GitHub Actions publishing checks with the updated plugin dependency versions.
+
 ## v1.2.0 (2026-12-22)
 - **Live OrcaSlicer Preset Sync in `.3MF` Export:** Exported multicolor `.3MF` files now preserve your active OrcaSlicer printer and process presets while automatically mapping AMS / ACE Pro filament colors.
 - **Improved Orca Filament Detection:** Reads active filament slots directly from OrcaSlicer's live preset bundle for more accurate 1-click color matching.

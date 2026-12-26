@@ -1,4 +1,4 @@
-# Orca Image to 3MF Studio v1.2.0
+# Orca Image to 3MF Studio v1.2.1
 
 Turn any **PNG, JPG, WebP, or SVG** logo or artwork into a watertight, multicolor `.3MF` or `.STL` keychain, fridge magnet, coaster, badge, or NFC tag directly inside **OrcaSlicer 2.5+** — 100% offline.
 
@@ -16,3 +16,7 @@ Turn any **PNG, JPG, WebP, or SVG** logo or artwork into a watertight, multicolo
 
 ## License
 MIT License
+
+---
+
+☕ **Enjoying SevenLabs 3D plugins?** Support ongoing free updates and new tools on [Ko-fi](https://ko-fi.com/sevenlabs3d).

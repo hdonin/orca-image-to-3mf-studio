@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "pillow", "contourpy", "shapely", "edt"]
+# dependencies = ["numpy", "manifold3d<4", "pillow>=13.0.0", "contourpy", "shapely", "edt"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Image to 3MF Studio"
 # description = "100% offline PNG/JPG/WebP/SVG to smooth vector multicolor .3MF/.STL studio powered by manifold3d, contourpy, shapely, edt & pillow: 1-click recipes, Front/Back & 3D preview, Face-Down AMS, Relief, Single-Nozzle swaps, Contour/Plaque/Circle backing, external drag Keychain Loop & NFC/Magnet pockets."
 # author = "sevenlabs3d"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """
-Orca Image to 3MF Studio — v1.2.0 (by sevenlabs3d)
+Orca Image to 3MF Studio — v1.2.1 (by sevenlabs3d)
 
 100% Offline Vector-Smooth Multicolor .3MF / .STL Studio powered by:
 - manifold3d (true 3D CSG booleans, 0 open edges mathematically)
@@ -71,7 +71,7 @@ try:
 except ImportError:
     PILImage = None
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 PLUGIN_NAME = "Orca Image to 3MF Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -795,6 +795,25 @@ class Image3MFEngine:
                 base_cs = m3d.CrossSection([SmoothVectorizer.circle_poly(fg_cx, fg_cy, rad_c, 64)])
             elif bshape == "contour":
                 base_cs = cls._cs_offset(cls._cs_offset(fg_cs, margin + 2.6), -2.6)
+                # Fill all accidental interior holes inside line-art/outline drawings so Contour
+                # backing is always a solid continuous plaque (keychain hole is punched afterward).
+                try:
+                    _raw_polys = base_cs.to_polygons()
+                    _outers = []
+                    for _pl in _raw_polys:
+                        if len(_pl) < 3:
+                            continue
+                        _a = 0.0
+                        for _k in range(len(_pl)):
+                            _x1, _y1 = float(_pl[_k][0]), float(_pl[_k][1])
+                            _x2, _y2 = float(_pl[(_k + 1) % len(_pl)][0]), float(_pl[(_k + 1) % len(_pl)][1])
+                            _a += _x1 * _y2 - _x2 * _y1
+                        if _a > 0.0:
+                            _outers.append([(float(_p[0]), float(_p[1])) for _p in _pl])
+                    if _outers:
+                        base_cs = m3d.CrossSection(_outers)
+                except Exception:
+                    pass
             else:
                 base_cs = fg_cs
 
@@ -1078,16 +1097,14 @@ class Image3MFEngine:
         ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="text/xml"/></Types>'
         rels_xml = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'
 
-        proj_cfg = Image3MFEngine._build_live_project_settings(palette_list)
-
+        # Printer-preserving .3MF: NEVER write Metadata/project_settings.config so active
+        # printer, filament, and process presets in OrcaSlicer are never overwritten.
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct_xml)
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
             zf.writestr("Metadata/model_settings.config", ms_xml)
-            if proj_cfg:
-                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod

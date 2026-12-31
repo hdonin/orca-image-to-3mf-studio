@@ -3,12 +3,12 @@
 # dependencies = ["numpy", "manifold3d<4", "pillow>=13.0.0", "contourpy", "shapely", "edt"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Image to 3MF Studio"
-# description = "100% offline PNG/JPG/WebP/SVG to smooth vector multicolor .3MF/.STL studio powered by manifold3d, contourpy, shapely, edt & pillow: 1-click recipes, Front/Back & 3D preview, Face-Down AMS, Relief, Single-Nozzle swaps, Contour/Plaque/Circle backing, external drag Keychain Loop & NFC/Magnet pockets."
+# description = "PNG/JPG/WebP/SVG + Multi-AI Art Studio (6 providers incl. free Cloudflare FLUX.1) to smooth vector multicolor .3MF/.STL studio powered by manifold3d, contourpy, shapely, edt & pillow: 1-click recipes, 3D preview, Face-Down AMS, Relief, Single-Nozzle swaps, Contour/Plaque/Circle backing, drag Keychain Loop & NFC/Magnet pockets."
 # author = "sevenlabs3d"
-# version = "1.2.1"
+# version = "1.3.0"
 # ///
 """
-Orca Image to 3MF Studio — v1.2.1 (by sevenlabs3d)
+Orca Image to 3MF Studio — v1.3.0 (by sevenlabs3d)
 
 100% Offline Vector-Smooth Multicolor .3MF / .STL Studio powered by:
 - manifold3d (true 3D CSG booleans, 0 open edges mathematically)
@@ -25,9 +25,14 @@ import io
 import json
 import html as _html
 import math
+import os
 import re
 import struct
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import copy  # noqa: F401 (preload for audit-hook-free runtime)
 import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
 import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
@@ -41,6 +46,7 @@ except ImportError:
 
 import numpy as np
 import numpy.ma  # noqa: F401 (preload for contourpy zero-audit-hook runtime)
+import numpy.random  # noqa: F401 (preload for zero-audit-hook runtime)
 
 try:
     import manifold3d as m3d
@@ -71,7 +77,7 @@ try:
 except ImportError:
     PILImage = None
 
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.3.0"
 PLUGIN_NAME = "Orca Image to 3MF Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -511,6 +517,30 @@ class ImageQuantizer:
                 if 0 <= nr < h and 0 <= nc < w and cand_bg[nr, nc] and not visited[nr, nc]:
                     visited[nr, nc] = True; q.append((nr, nc))
         fg = alpha_fg & (~visited)
+        if not np.any(fg):
+            return alpha_fg, False
+        # Prune tiny detached floating background-artifact islands (< 0.4% of foreground and < 45 px)
+        # while keeping real multi-word/logo components intact.
+        tot_fg = int(np.sum(fg))
+        min_island = max(12, min(45, int(tot_fg * 0.004)))
+        if tot_fg > min_island * 4:
+            seen_i = np.zeros((h, w), dtype=bool)
+            for rr in range(h):
+                for cc in range(w):
+                    if not fg[rr, cc] or seen_i[rr, cc]:
+                        continue
+                    comp = [(rr, cc)]
+                    seen_i[rr, cc] = True
+                    idx_i = 0
+                    while idx_i < len(comp):
+                        cr, ccc = comp[idx_i]; idx_i += 1
+                        for nr, nc in ((cr - 1, ccc), (cr + 1, ccc), (cr, ccc - 1), (cr, ccc + 1)):
+                            if 0 <= nr < h and 0 <= nc < w and fg[nr, nc] and not seen_i[nr, nc]:
+                                seen_i[nr, nc] = True
+                                comp.append((nr, nc))
+                    if len(comp) < min_island:
+                        for cr, ccc in comp:
+                            fg[cr, ccc] = False
         return (fg if np.any(fg) else alpha_fg), False
 
     @staticmethod
@@ -570,27 +600,27 @@ class ImageQuantizer:
         label_map = np.full((h, w), -1, dtype=np.int16)
         label_map[ys, xs] = np.array([inv_order[remap[int(v)]] for v in full_lbl], dtype=np.int16)
 
-        # Decontaminate outer anti-aliasing fringe ONLY for opaque-BG images using C++ edt when available
+        # Outline-preserving anti-aliasing fringe cleanup: only clean faint BG-blended edge pixels (<=1.4px),
+        # NEVER overwrite dark/bold outer contours with lighter interior fills.
         if remove_bg and (not had_alpha_bg) and len(palette) > 1 and h > 6 and w > 6:
             cur_fg = label_map >= 0
+            rgb_f = rgba[:, :, :3].astype(np.float32)
+            corners = np.array([rgb_f[0, 0], rgb_f[0, w - 1], rgb_f[h - 1, 0], rgb_f[h - 1, w - 1]], dtype=np.float32)
+            bg_col = np.median(corners, axis=0)
+            bg_dist = np.sqrt(np.sum((rgb_f - bg_col[None, None, :]) ** 2, axis=2))
             if edt_lib is not None:
                 try:
                     d_in = edt_lib.edt(cur_fg.astype(np.uint8))
-                    clean_mask = d_in >= 2.5
+                    outer_1px = cur_fg & (d_in < 1.45) & (bg_dist < 85.0)
                 except Exception:
-                    clean_mask = cur_fg.copy()
+                    outer_1px = np.zeros((h, w), dtype=bool)
             else:
-                er = cur_fg.copy()
-                for _ in range(3):
-                    p_er = np.pad(er, 1, mode="constant", constant_values=False)
-                    nxt_er = p_er[1:-1, 1:-1] & p_er[:-2, 1:-1] & p_er[2:, 1:-1] & p_er[1:-1, :-2] & p_er[1:-1, 2:]
-                    if not np.any(nxt_er):
-                        break
-                    er = nxt_er
-                clean_mask = er.copy()
-
-            if np.any(clean_mask):
-                for _ in range(4):
+                p_fg = np.pad(cur_fg, 1, mode="constant", constant_values=False)
+                er1 = p_fg[1:-1, 1:-1] & p_fg[:-2, 1:-1] & p_fg[2:, 1:-1] & p_fg[1:-1, :-2] & p_fg[1:-1, 2:]
+                outer_1px = cur_fg & (~er1) & (bg_dist < 85.0)
+            clean_mask = cur_fg & (~outer_1px)
+            if np.any(clean_mask) and np.any(outer_1px):
+                for _ in range(2):
                     ring = cur_fg & (~clean_mask)
                     ry, rx = np.nonzero(ring)
                     if len(ry) == 0:
@@ -1128,6 +1158,920 @@ class Image3MFEngine:
         return out.getvalue()
 
 
+
+# =============================================================================
+# 4B. Multi-AI Art Studio Backend & Native OrcaSlicer Plugin Configuration UI
+# =============================================================================
+_ENGINE_LOCK = threading.Lock()
+
+AI_PROMPT_PRESETS: Dict[str, Dict[str, str]] = {
+    "keychain_mascot": {
+        "label": "Keychain / Mascot Sticker (Flat Vector)",
+        "placeholder": "e.g. cute corgi wearing sunglasses, retro astronaut cat, smiling avocado",
+        "template": (
+            "Flat 2D vibrant 4-color vector die-cut sticker illustration of {subject}, centered with generous margin "
+            "on a pure flat solid white #FFFFFF background. Use ONLY 4 bold solid flat colors with thick clean dark "
+            "outlines and closed shapes, modern enamel-pin vinyl decal style ready for 3D printing. "
+            "STRICTLY flat 2D graphic: NO gradients, NO shading, NO 3D render, NO shadows, NO mockup, NO paper texture."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white vector die-cut sticker illustration of {subject}, centered with generous margin "
+            "on a pure flat solid white #FFFFFF background. Solid jet-black #000000 bold shapes and thick clean strokes, "
+            "high contrast 2-color vinyl decal style. STRICTLY flat 2D graphic: NO gray tones, NO gradients, NO shadows, NO mockup."
+        ),
+    },
+    "logo_badge": {
+        "label": "Emblem / Logo Badge (Shield or Circle)",
+        "placeholder": "e.g. mountain coffee roasters badge, cyber wolf tech emblem, makerspace crest",
+        "template": (
+            "Flat 2D vibrant 4-color circular emblem logo badge of {subject}, centered cleanly on a pure flat solid "
+            "white #FFFFFF background. Use ONLY 4 crisp solid flat colors with bold geometric shapes and thick clean lines "
+            "at least 2mm wide, modern screenprint patch style. STRICTLY flat 2D graphic: NO gradients, NO bevels, "
+            "NO metallic shading, NO 3D perspective, NO shadows, NO mockup."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white circular emblem logo badge of {subject}, centered on a pure flat solid white "
+            "#FFFFFF background. Crisp solid jet-black #000000 bold shapes, high contrast 2-color stencil emblem. "
+            "STRICTLY flat 2D graphic: NO gray shading, NO gradients, NO 3D perspective, NO shadows."
+        ),
+    },
+    "chibi_cute": {
+        "label": "Cute Chibi / Pet Magnet (Rounded Vector)",
+        "placeholder": "e.g. happy golden retriever puppy, kawaii baby dragon, sleepy red panda",
+        "template": (
+            "Flat 2D kawaii chibi vector character of {subject}, centered on a pure flat solid white #FFFFFF background "
+            "with generous white margin. Use ONLY 4 cheerful solid flat colors with thick smooth dark outlines and simple "
+            "chunky shapes ideal for a 3D-printed fridge magnet. STRICTLY flat 2D graphic: NO gradients, NO soft airbrush, "
+            "NO 3D rendering, NO shadows, NO background scenery."
+        ),
+        "template_bw": (
+            "Flat 2D kawaii chibi black-and-white vector icon of {subject}, centered on a pure flat solid white #FFFFFF "
+            "background. Thick smooth jet-black #000000 outlines, cute minimal 2-color sticker style. "
+            "STRICTLY flat 2D graphic: NO gray tones, NO shading, NO shadows, NO background scenery."
+        ),
+    },
+    "retro_coaster": {
+        "label": "Retro Pop-Art / Vintage Coaster (Circular)",
+        "placeholder": "e.g. vintage cassette tape, sunset surf wave, classic steamboat captain",
+        "template": (
+            "Flat 2D vibrant 4-color retro screenprint circular coaster illustration of {subject} inside a bold circular "
+            "border, centered on a pure flat solid white #FFFFFF background. Use ONLY 4 bold vintage flat colors "
+            "(teal, coral red, warm cream, deep navy) with crisp thick ink lines. STRICTLY flat 2D graphic: "
+            "NO gradients, NO halftone dots, NO distressing, NO 3D mockup, NO shadows."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white vintage linocut circular coaster graphic of {subject} inside a bold circular border, "
+            "centered on pure flat solid white #FFFFFF. Solid jet-black #000000 bold lines, high contrast 2-color only. "
+            "STRICTLY flat 2D graphic: NO gray tones, NO texture, NO shadows, NO mockup."
+        ),
+    },
+    "botanical": {
+        "label": "Botanical / Floral Patch",
+        "placeholder": "e.g. monstera leaf cluster, cherry blossom branch, lavender bouquet",
+        "template": (
+            "Flat 2D vibrant 4-color botanical vector clip art of {subject}, centered cleanly on a pure flat solid "
+            "white #FFFFFF background. Use ONLY 4 solid flat colors (deep forest green, coral pink, warm gold, dark outline) "
+            "with thick clean stems and bold petals, crisp vinyl decal style. STRICTLY flat 2D graphic: NO watercolor, "
+            "NO gradients, NO shadows, NO texture, NO mockup."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white botanical vector silhouette of {subject}, centered on pure flat solid white #FFFFFF. "
+            "Solid jet-black #000000 thick stems and bold petals, crisp 2-color decal style. "
+            "STRICTLY flat 2D graphic: NO gray tones, NO shadows, NO texture."
+        ),
+    },
+    "gaming_esports": {
+        "label": "Gaming / Sports Mascot Crest",
+        "placeholder": "e.g. fierce cyber phoenix, pixel arcade controller, roaring lion shield",
+        "template": (
+            "Flat 2D vibrant 4-color esports mascot shield crest of {subject}, centered cleanly on a pure flat solid "
+            "white #FFFFFF background. Use ONLY 4 high-contrast solid flat colors with razor-sharp angular outlines "
+            "and thick strokes, pro sports decal style. STRICTLY flat 2D graphic: NO gradients, NO glow effects, "
+            "NO metallic shading, NO shadows, NO mockup."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white esports mascot shield crest of {subject}, centered on pure flat solid white #FFFFFF. "
+            "Solid jet-black #000000 bold angular shapes, crisp 2-color stencil style. "
+            "STRICTLY flat 2D graphic: NO gray tones, NO glow, NO shadows."
+        ),
+    },
+    "monogram_text": {
+        "label": "Bold Lettering / Name Plaque",
+        "placeholder": "e.g. COFFEE FIRST, MAKER LAB, LEVEL UP",
+        "template": (
+            "Flat 2D vibrant 4-color vector typographic sticker reading exact text \"{subject}\" in chunky bold clean "
+            "block lettering with simple flat decorative accents, centered on a pure flat solid white #FFFFFF background. "
+            "Use ONLY 4 solid flat colors with crisp edges. STRICTLY flat 2D graphic: NO gradients, NO 3D bevels, "
+            "NO drop shadows, NO grunge texture, NO mockup."
+        ),
+        "template_bw": (
+            "Flat 2D black-and-white vector typographic sticker reading exact text \"{subject}\" in chunky bold clean "
+            "block lettering, centered on pure flat solid white #FFFFFF. Solid jet-black #000000 thick letters, "
+            "high contrast 2-color only. STRICTLY flat 2D graphic: NO gray tones, NO shadows, NO grunge."
+        ),
+    },
+    "silhouette_2c": {
+        "label": "Minimalist 2-Color Icon / Silhouette",
+        "placeholder": "e.g. howling wolf, mountain pine tree, electric guitar",
+        "template": (
+            "Flat 2D minimalist black-and-white vector silhouette icon of {subject}, centered with generous margin on "
+            "a pure flat solid white #FFFFFF background. Bold solid jet-black #000000 clean geometric silhouette, "
+            "thick connected shapes ideal for 2-color 3D printing. STRICTLY flat 2D graphic: NO gray tones, "
+            "NO gradients, NO fine hairline details, NO shadows, NO mockup."
+        ),
+        "template_bw": (
+            "Flat 2D minimalist black-and-white vector silhouette icon of {subject}, centered with generous margin on "
+            "a pure flat solid white #FFFFFF background. Bold solid jet-black #000000 clean geometric silhouette. "
+            "STRICTLY flat 2D graphic: NO gray tones, NO gradients, NO shadows, NO mockup."
+        ),
+    },
+    "custom": {
+        "label": "✏️ Custom Prompt (Freeform)",
+        "placeholder": "Optional — or paste your full prompt below",
+        "template": "{subject}",
+        "template_bw": "{subject}",
+    },
+}
+
+_AI_DEFAULT_HOSTS = [
+    "https://image.pollinations.ai",
+    "https://gen.pollinations.ai",
+    "https://api.cloudflare.com",
+    "https://router.huggingface.co",
+    "https://v3.fal.media",
+    "https://generativelanguage.googleapis.com",
+    "https://api.openai.com",
+    "http://127.0.0.1:11434",
+    "http://localhost:11434",
+]
+_AI_GRANTED_HOSTS = set(_AI_DEFAULT_HOSTS)
+
+
+def _ensure_ai_network_permission(extra_url: str = "") -> None:
+    if not orca or not hasattr(orca, "request_permissions"):
+        return
+    eu = str(extra_url or "").strip()
+    if not eu.startswith("http"):
+        return
+    parsed = urllib.parse.urlparse(eu)
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    if not base or base in _AI_GRANTED_HOSTS:
+        return
+    try:
+        orca.request_permissions(network_http=[base], threading=True)
+        _AI_GRANTED_HOSTS.add(base)
+    except Exception:
+        pass
+
+
+def _http_json_post(url: str, body: Dict[str, Any], headers: Dict[str, str], timeout: int = 90) -> Tuple[int, Dict[str, Any]]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw)
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8", errors="replace")
+        try:
+            return he.code, json.loads(raw)
+        except Exception:
+            return he.code, {"error": f"HTTP {he.code}: {raw[:240]}"}
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def _ollama_list_local_models(base_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+    bu = str(base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    try:
+        req = urllib.request.Request(f"{bu}/api/tags", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = [str(m.get("name") or "") for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]
+        return {"ok": True, "models": models}
+    except Exception as exc:
+        return {"ok": False, "models": [], "error": f"Could not reach Ollama at {bu}: {exc}"}
+
+
+def _ai_generate_image(req_data: Dict[str, Any]) -> Dict[str, Any]:
+    provider = str(req_data.get("provider") or "cloudflare").strip().lower()
+    api_key = str(req_data.get("api_key") or "").strip()
+    cf_acct = str(req_data.get("cloudflare_account_id") or "").strip()
+    model = str(req_data.get("model") or "").strip()
+    prompt = str(req_data.get("prompt") or "").strip()
+    ollama_url = str(req_data.get("ollama_url") or "http://127.0.0.1:11434").strip().rstrip("/")
+    if not prompt:
+        return {"ok": False, "error": "Please enter a subject or prompt first."}
+
+    if provider == "pollinations":
+        if not api_key:
+            return {"ok": False, "error": "Enter your free Pollinations API key from enter.pollinations.ai in OrcaSlicer → Plugins → Configuration (or switch to Cloudflare Workers AI for ~200 free FLUX.1/day)."}
+        pm = model or "flux"
+        seed = int((time.time() * 1000) % 9999991) + 1
+        qp = urllib.parse.quote(prompt[:900], safe="")
+        hdrs = {"User-Agent": "OrcaImageTo3MFStudio/1.3", "Accept": "image/*", "Authorization": f"Bearer {api_key}"}
+        url = f"https://gen.pollinations.ai/image/{qp}?model={urllib.parse.quote(pm)}&width=768&height=768&seed={seed}"
+        req = urllib.request.Request(url, method="GET", headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw_bytes = resp.read()
+                ctype = str(resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+            if ctype.startswith("image/") and len(raw_bytes) > 512:
+                b64_img = base64.b64encode(raw_bytes).decode("ascii")
+                return {
+                    "ok": True, "kind": "raster",
+                    "data_url": f"data:{ctype};base64,{b64_img}",
+                    "note": f"Generated with Pollinations ({pm})!",
+                }
+            txt = raw_bytes.decode("utf-8", errors="replace")[:260]
+            return {"ok": False, "error": f"Pollinations returned non-image response: {txt}"}
+        except urllib.error.HTTPError as he:
+            err_raw = ""
+            try:
+                err_raw = he.read().decode("utf-8", errors="replace")[:240]
+            except Exception:
+                err_raw = str(he)
+            if he.code in (429, 502, 503):
+                return {"ok": False, "error": f"Pollinations free queue is busy (HTTP {he.code}). Retry in a few seconds or switch to Cloudflare Workers AI (~200 free FLUX.1/day) in Plugin Configuration."}
+            return {"ok": False, "error": f"Pollinations HTTP {he.code}: {err_raw}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Pollinations error: {exc}"}
+
+    if provider == "cloudflare":
+        if not cf_acct or not api_key:
+            return {"ok": False, "error": "Enter your free Cloudflare Account ID and Workers AI API Token in OrcaSlicer → Plugins → Configuration (10,000 Neurons/day free, ~200 FLUX.1 images/day, no card needed)."}
+        cm = model or "@cf/black-forest-labs/flux-1-schnell"
+        url = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(cf_acct)}/ai/run/{cm}"
+        cf_body: Dict[str, Any] = {"prompt": prompt}
+        if "flux-1-schnell" in cm:
+            cf_body["steps"] = 4
+        req = urllib.request.Request(
+            url, data=json.dumps(cf_body).encode("utf-8"), method="POST",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json, image/png, image/jpeg"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw_bytes = resp.read()
+                ctype = str(resp.headers.get("Content-Type") or "application/json").split(";")[0].strip()
+            if ctype.startswith("image/") and len(raw_bytes) > 512:
+                b64_img = base64.b64encode(raw_bytes).decode("ascii")
+                return {"ok": True, "kind": "raster", "data_url": f"data:{ctype};base64,{b64_img}", "note": f"Generated with Cloudflare Workers AI ({cm.split('/')[-1]})!"}
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            res_obj = payload.get("result") if isinstance(payload, dict) else None
+            b64_img = str(res_obj.get("image") or "") if isinstance(res_obj, dict) else ""
+            if b64_img:
+                mime = "image/png" if b64_img.startswith("iVBOR") else "image/jpeg"
+                return {"ok": True, "kind": "raster", "data_url": f"data:{mime};base64,{b64_img}", "note": f"Generated with Cloudflare Workers AI ({cm.split('/')[-1]})!"}
+            errs = payload.get("errors") if isinstance(payload, dict) else None
+            err_msg = str((errs[0].get("message") if isinstance(errs, list) and errs and isinstance(errs[0], dict) else payload))[:280]
+            return {"ok": False, "error": f"Cloudflare Workers AI error: {err_msg}"}
+        except urllib.error.HTTPError as he:
+            err_txt = ""
+            try:
+                err_raw = he.read().decode("utf-8", errors="replace")
+                err_obj = json.loads(err_raw)
+                errs = err_obj.get("errors") if isinstance(err_obj, dict) else None
+                err_txt = str((errs[0].get("message") if isinstance(errs, list) and errs and isinstance(errs[0], dict) else err_raw))[:280]
+            except Exception:
+                err_txt = str(he)
+            return {"ok": False, "error": f"Cloudflare HTTP {he.code}: {err_txt}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Cloudflare Workers AI error: {exc}"}
+
+    if provider == "huggingface":
+        if not api_key:
+            return {"ok": False, "error": "Enter your Hugging Face token in OrcaSlicer → Plugins → Configuration — or switch to Cloudflare Workers AI for free."}
+        hm = model or "black-forest-labs/FLUX.1-schnell"
+        if hm == "black-forest-labs/FLUX.1-schnell":
+            url = "https://router.huggingface.co/fal-ai/fal-ai/flux/schnell"
+            body_bytes = json.dumps({"prompt": prompt, "image_size": "square_hd"}).encode("utf-8")
+            accept_hdr = "application/json, image/png"
+        elif hm == "black-forest-labs/FLUX.1-dev":
+            url = "https://router.huggingface.co/fal-ai/fal-ai/flux/dev"
+            body_bytes = json.dumps({"prompt": prompt, "image_size": "square_hd"}).encode("utf-8")
+            accept_hdr = "application/json, image/png"
+        else:
+            url = f"https://router.huggingface.co/hf-inference/models/{hm}"
+            body_bytes = json.dumps({"inputs": prompt, "parameters": {"width": 1024, "height": 1024}}).encode("utf-8")
+            accept_hdr = "image/png, application/json"
+        req = urllib.request.Request(
+            url, data=body_bytes, method="POST",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": accept_hdr},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw_bytes = resp.read()
+                ctype = str(resp.headers.get("Content-Type") or "image/png").split(";")[0].strip()
+            if ctype.startswith("image/") and len(raw_bytes) > 512:
+                b64_img = base64.b64encode(raw_bytes).decode("ascii")
+                return {"ok": True, "kind": "raster", "data_url": f"data:{ctype};base64,{b64_img}", "note": f"Generated with Hugging Face ({hm.split('/')[-1]})!"}
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            imgs = payload.get("images") if isinstance(payload, dict) else None
+            if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict) and imgs[0].get("url"):
+                img_u = str(imgs[0]["url"])
+                _ensure_ai_network_permission(img_u)
+                dl_req = urllib.request.Request(img_u, headers={"User-Agent": "OrcaImageTo3MFStudio/1.3"})
+                with urllib.request.urlopen(dl_req, timeout=60) as dr:
+                    dl_bytes = dr.read()
+                    dl_mime = str(dr.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                b64_img = base64.b64encode(dl_bytes).decode("ascii")
+                return {"ok": True, "kind": "raster", "data_url": f"data:{dl_mime};base64,{b64_img}", "note": f"Generated with Hugging Face ({hm.split('/')[-1]})!"}
+            return {"ok": False, "error": f"Hugging Face returned unexpected response: {str(payload)[:260]}"}
+        except urllib.error.HTTPError as he:
+            err_txt = ""
+            try:
+                err_raw = he.read().decode("utf-8", errors="replace")
+                err_obj = json.loads(err_raw)
+                err_txt = str(err_obj.get("error") or err_raw)[:280]
+            except Exception:
+                err_txt = str(he)
+            if he.code in (402, 403):
+                return {"ok": False, "error": f"Hugging Face HTTP {he.code}: Free inference credits exhausted (HF PRO/credits required). Switch to Cloudflare Workers AI (~200 FLUX.1/day free) in Plugin Configuration."}
+            return {"ok": False, "error": f"Hugging Face HTTP {he.code}: {err_txt}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Hugging Face error: {exc}"}
+
+    if provider == "gemini":
+        if not api_key:
+            return {"ok": False, "error": "Enter your Google Gemini API key in OrcaSlicer → Plugins → Configuration."}
+        gm = model or "gemini-2.5-flash-image"
+        if gm.startswith("imagen-"):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(gm)}:predict?key={urllib.parse.quote(api_key)}"
+            st, payload = _http_json_post(url, {"instances": [{"prompt": prompt}], "parameters": {"sampleCount": 1, "aspectRatio": "1:1"}}, headers={}, timeout=90)
+            preds = payload.get("predictions") if isinstance(payload, dict) else None
+            if isinstance(preds, list) and preds and isinstance(preds[0], dict) and preds[0].get("bytesBase64Encoded"):
+                mime = str(preds[0].get("mimeType") or "image/png")
+                return {"ok": True, "kind": "raster", "data_url": f"data:{mime};base64,{preds[0]['bytesBase64Encoded']}", "note": f"Generated with {gm}!"}
+            err_msg = str(((payload.get("error") or {}).get("message") if isinstance(payload.get("error"), dict) else payload.get("error")) or f"Imagen returned HTTP {st}.")
+            return {"ok": False, "error": err_msg}
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(gm)}:generateContent?key={urllib.parse.quote(api_key)}"
+        st, payload = _http_json_post(url, {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]}}, headers={}, timeout=90)
+        cands = payload.get("candidates") if isinstance(payload, dict) else None
+        if isinstance(cands, list):
+            for c in cands:
+                parts = ((c.get("content") or {}).get("parts") or []) if isinstance(c, dict) else []
+                for pt in parts:
+                    inl = pt.get("inlineData") or pt.get("inline_data")
+                    if isinstance(inl, dict) and inl.get("data"):
+                        mime = str(inl.get("mimeType") or inl.get("mime_type") or "image/png")
+                        return {"ok": True, "kind": "raster", "data_url": f"data:{mime};base64,{inl['data']}", "note": f"Generated with {gm}!"}
+        err_msg = str(((payload.get("error") or {}).get("message") if isinstance(payload.get("error"), dict) else payload.get("error")) or f"Gemini Image returned HTTP {st}.")
+        if st == 429 or "limit: 0" in err_msg.lower():
+            return {"ok": False, "error": "Gemini Image requires billing enabled on Google AI Studio. Tip: switch to Cloudflare Workers AI (~200 FLUX.1/day free) in Plugin Configuration."}
+        return {"ok": False, "error": err_msg}
+
+    if provider == "openai":
+        if not api_key:
+            return {"ok": False, "error": "Enter your OpenAI API key in OrcaSlicer → Plugins → Configuration."}
+        om = model or "gpt-image-1"
+        body: Dict[str, Any] = {"model": om, "prompt": prompt, "size": "1024x1024"}
+        if om != "gpt-image-1":
+            body["response_format"] = "b64_json"
+        st, payload = _http_json_post("https://api.openai.com/v1/images/generations", body, headers={"Authorization": f"Bearer {api_key}"}, timeout=90)
+        dlist = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(dlist, list) and dlist and isinstance(dlist[0], dict):
+            b64 = dlist[0].get("b64_json")
+            if b64:
+                return {"ok": True, "kind": "raster", "data_url": f"data:image/png;base64,{b64}", "note": f"Generated with {om}!"}
+            img_u = dlist[0].get("url")
+            if isinstance(img_u, str) and img_u.startswith("http"):
+                try:
+                    with urllib.request.urlopen(img_u, timeout=30) as r:
+                        b64_dl = base64.b64encode(r.read()).decode("ascii")
+                    return {"ok": True, "kind": "raster", "data_url": f"data:image/png;base64,{b64_dl}", "note": f"Generated with {om}!"}
+                except Exception:
+                    pass
+        err_msg = str(((payload.get("error") or {}).get("message") if isinstance(payload.get("error"), dict) else payload.get("error")) or f"OpenAI image generation failed (HTTP {st}).")
+        return {"ok": False, "error": err_msg}
+
+    if provider == "ollama_image":
+        lm = model or "x/z-image-turbo"
+        st, payload = _http_json_post(f"{ollama_url}/v1/images/generations", {"model": lm, "prompt": prompt, "size": "768x768", "response_format": "b64_json"}, headers={}, timeout=120)
+        dlist = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(dlist, list) and dlist and isinstance(dlist[0], dict) and dlist[0].get("b64_json"):
+            return {"ok": True, "kind": "raster", "data_url": f"data:image/png;base64,{dlist[0]['b64_json']}", "note": f"Generated locally with {lm}!"}
+        err_msg = str(payload.get("error") or f"Local image endpoint returned HTTP {st}. Make sure Ollama Image / Stable Diffusion / ComfyUI is running at {ollama_url}.")
+        return {"ok": False, "error": err_msg}
+
+    return {"ok": False, "error": f"Unknown AI provider: {provider}"}
+
+
+class Image3MFConfigStore:
+    _capabilities: List[Any] = []
+    _VALID_PROVIDERS = ("pollinations", "cloudflare", "huggingface", "gemini", "openai", "ollama_image")
+    _KEY_FIELDS = ("key_pollinations", "key_cloudflare", "key_huggingface", "key_gemini", "key_openai")
+    _cache: Dict[str, Any] = {
+        "ai_provider": "cloudflare",
+        "ai_model": "@cf/black-forest-labs/flux-1-schnell",
+        "ai_custom_model": "",
+        "key_pollinations": "",
+        "key_cloudflare": "",
+        "cloudflare_account_id": "",
+        "key_huggingface": "",
+        "key_gemini": "",
+        "key_openai": "",
+        "ollama_url": "http://127.0.0.1:11434",
+        "export_mode": "download",
+        "custom_export_dir": "",
+        "ai_save_dir": "",
+        "updated_at": 0,
+    }
+
+    @classmethod
+    def default_config_dict(cls) -> Dict[str, Any]:
+        return {
+            "ai_provider": "cloudflare",
+            "ai_model": "@cf/black-forest-labs/flux-1-schnell",
+            "ai_custom_model": "",
+            "key_pollinations": "",
+            "key_cloudflare": "",
+            "cloudflare_account_id": "",
+            "key_huggingface": "",
+            "key_gemini": "",
+            "key_openai": "",
+            "ollama_url": "http://127.0.0.1:11434",
+            "export_mode": "download",
+            "custom_export_dir": "",
+            "ai_save_dir": "",
+            "updated_at": 0,
+        }
+
+    @classmethod
+    def register(cls, cap: Any) -> None:
+        if cap is not None and cap not in cls._capabilities:
+            cls._capabilities.append(cap)
+
+    @classmethod
+    def active_key(cls, cfg: Optional[Dict[str, Any]] = None) -> str:
+        c = cfg or cls._cache
+        pv = str(c.get("ai_provider") or "cloudflare").strip().lower()
+        return str(c.get(f"key_{pv}") or "").strip()
+
+    @classmethod
+    def active_model(cls, cfg: Optional[Dict[str, Any]] = None) -> str:
+        c = cfg or cls._cache
+        cm = str(c.get("ai_custom_model") or "").strip()
+        return cm if cm else str(c.get("ai_model") or "").strip()
+
+    @classmethod
+    def _sanitize_provider(cls, raw_pv: Any) -> str:
+        pv = str(raw_pv or "").strip().lower()
+        return pv if pv in cls._VALID_PROVIDERS else "cloudflare"
+
+    @classmethod
+    def load(cls, cap: Any = None) -> Dict[str, Any]:
+        if cap is not None:
+            cls.register(cap)
+        best_upd = int(cls._cache.get("updated_at") or 0)
+        for c in list(cls._capabilities):
+            if hasattr(c, "get_config"):
+                try:
+                    raw = c.get_config()
+                    parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, dict) else {})
+                    if not isinstance(parsed, dict) or not parsed:
+                        continue
+                    for kk in cls._KEY_FIELDS:
+                        kv = str(parsed.get(kk) or "").strip()
+                        if kv and kv != "__KEEP__":
+                            cls._cache[kk] = kv
+                    if str(parsed.get("cloudflare_account_id") or "").strip():
+                        cls._cache["cloudflare_account_id"] = str(parsed.get("cloudflare_account_id")).strip()
+                    cap_upd = int(parsed.get("updated_at") or 0)
+                    cap_pv = str(parsed.get("ai_provider") or "").strip().lower()
+                    has_modern = (cap_pv in cls._VALID_PROVIDERS) or ("key_pollinations" in parsed) or ("key_cloudflare" in parsed)
+                    if (cap_upd > best_upd) or (cap_upd == best_upd and has_modern):
+                        for k in cls.default_config_dict().keys():
+                            if k == "updated_at":
+                                continue
+                            if k in parsed and parsed[k] is not None:
+                                v = str(parsed[k]).strip()
+                                if k.startswith("key_") and (not v or v == "__KEEP__"):
+                                    continue
+                                if k == "ai_provider" and v not in cls._VALID_PROVIDERS:
+                                    continue
+                                cls._cache[k] = v
+                        best_upd = max(best_upd, cap_upd)
+                        cls._cache["updated_at"] = best_upd
+                except Exception:
+                    pass
+        cls._cache["ai_provider"] = cls._sanitize_provider(cls._cache.get("ai_provider"))
+        return dict(cls._cache)
+
+    @classmethod
+    def save(cls, updates: Dict[str, Any], cap: Any = None) -> Dict[str, Any]:
+        if cap is not None:
+            cls.register(cap)
+        for k in cls.default_config_dict().keys():
+            if k == "updated_at":
+                continue
+            if k in updates and updates[k] is not None:
+                v = str(updates[k]).strip()
+                if k.startswith("key_") and v == "__KEEP__":
+                    continue
+                if k == "ai_provider" and v not in cls._VALID_PROVIDERS:
+                    continue
+                cls._cache[k] = v
+        cls._cache["ai_provider"] = cls._sanitize_provider(cls._cache.get("ai_provider"))
+        cls._cache["updated_at"] = int(time.time() * 1000)
+        payload_str = json.dumps(cls._cache, ensure_ascii=False)
+        for c in list(cls._capabilities):
+            for fn_name in ("save_config", "set_config"):
+                if hasattr(c, fn_name):
+                    try:
+                        getattr(c, fn_name)(payload_str)
+                        break
+                    except Exception:
+                        pass
+        return dict(cls._cache)
+
+    @classmethod
+    def public_summary(cls) -> Dict[str, Any]:
+        cfg = cls.load()
+        pv = cls._sanitize_provider(cfg.get("ai_provider"))
+        return {
+            "ai_provider": pv,
+            "ai_model": cls.active_model(cfg),
+            "ollama_url": cfg.get("ollama_url", "http://127.0.0.1:11434"),
+            "has_api_key": bool(cls.active_key(cfg)),
+            "has_account_id": bool(str(cfg.get("cloudflare_account_id") or "").strip()),
+            "export_mode": cfg.get("export_mode", "download"),
+            "custom_export_dir": cfg.get("custom_export_dir", ""),
+            "ai_save_dir": cfg.get("ai_save_dir", ""),
+        }
+
+
+def build_config_ui_html(cap: Any = None) -> str:
+    cfg = Image3MFConfigStore.load(cap)
+    app_lang = "en"
+    if orca and hasattr(orca, "host") and hasattr(orca.host, "app_language"):
+        try:
+            al = str(orca.host.app_language() or "en").lower()
+            if al.startswith("pt"):
+                app_lang = "pt"
+        except Exception:
+            pass
+    cfg_json = json.dumps({
+        "lang": app_lang,
+        "ai_provider": cfg.get("ai_provider", "cloudflare"),
+        "ai_model": cfg.get("ai_model", "@cf/black-forest-labs/flux-1-schnell"),
+        "ai_custom_model": cfg.get("ai_custom_model", ""),
+        "cloudflare_account_id": cfg.get("cloudflare_account_id", ""),
+        "has_keys": {
+            "pollinations": bool(str(cfg.get("key_pollinations", "")).strip()),
+            "cloudflare": bool(str(cfg.get("key_cloudflare", "")).strip()),
+            "huggingface": bool(str(cfg.get("key_huggingface", "")).strip()),
+            "gemini": bool(str(cfg.get("key_gemini", "")).strip()),
+            "openai": bool(str(cfg.get("key_openai", "")).strip()),
+        },
+        "ollama_url": cfg.get("ollama_url", "http://127.0.0.1:11434"),
+        "export_mode": cfg.get("export_mode", "download"),
+        "custom_export_dir": cfg.get("custom_export_dir", ""),
+        "ai_save_dir": cfg.get("ai_save_dir", ""),
+    }, ensure_ascii=False)
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>Orca Image to 3MF Studio — Configuration</title>
+<style>
+:root { --bg:#0f141e; --card:#171e2c; --inp:#0d121b; --border:#283347; --text:#f1f5f9; --muted:#94a3b8; --accent:#06b6d4; --ok:#34d399; --warn:#fbbf24; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); font-size:12.5px; padding:14px; }
+.wrap { max-width:680px; margin:0 auto; display:flex; flex-direction:column; gap:12px; }
+.head { display:flex; align-items:center; justify-content:space-between; }
+.title { font-size:15px; font-weight:800; }
+.badge { font-size:11px; font-weight:700; padding:2px 9px; border-radius:999px; background:rgba(6,182,212,.18); color:#22d3ee; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
+.card-t { font-size:12px; font-weight:800; text-transform:uppercase; letter-spacing:.04em; color:#38bdf8; }
+label { display:block; font-size:11.5px; font-weight:700; color:#e2e8f0; margin-bottom:4px; }
+input, select { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--inp); color:var(--text); font-size:12.5px; }
+input:focus, select:focus { outline:none; border-color:var(--accent); }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+@media (max-width:520px) { .grid2 { grid-template-columns:1fr; } }
+.row { display:flex; gap:8px; align-items:center; }
+.row > * { flex:1; min-width:0; }
+.btn { border:1px solid var(--border); background:#232d40; color:var(--text); padding:8px 13px; border-radius:8px; font-weight:700; font-size:12px; cursor:pointer; }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.btn:hover { filter:brightness(1.1); }
+.hint { font-size:11px; color:var(--muted); line-height:1.45; }
+.msg { display:none; padding:9px 11px; border-radius:8px; font-size:11.5px; font-weight:600; }
+.msg.ok { display:block; background:rgba(52,211,153,.14); color:var(--ok); border:1px solid rgba(52,211,153,.35); }
+.msg.warn { display:block; background:rgba(251,191,36,.12); color:var(--warn); border:1px solid rgba(251,191,36,.35); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="title" id="txtTitle">📓 Orca Image to 3MF Studio — Settings</div>
+    <span class="badge">v""" + PLUGIN_VERSION + """</span>
+  </div>
+
+  <div class="card">
+    <div class="card-t" id="secAi">🤖 AI Image Cover Engine (Real Image Models)</div>
+    <div class="grid2">
+      <div>
+        <label for="cfgProvider" id="lblProv">Active AI Provider:</label>
+        <select id="cfgProvider">
+          <option value="cloudflare">☁️ Cloudflare Workers AI — FLUX.1 (Free ~170/day, No Card)</option>
+          <option value="pollinations">🌸 Pollinations.ai — FLUX (Free Key at enter.pollinations.ai)</option>
+          <option value="huggingface">🤗 Hugging Face — FLUX.1 via fal-ai (Credits / PRO)</option>
+          <option value="gemini">✨ Google Gemini Image (Pay-as-you-go)</option>
+          <option value="openai">🤖 OpenAI Image (GPT-Image-1 / DALL-E 3)</option>
+          <option value="ollama_image">🦙 Local Image API (Ollama / SD / ComfyUI)</option>
+        </select>
+      </div>
+      <div>
+        <label for="cfgModel" id="lblModel">Provider Primary Model:</label>
+        <select id="cfgModel"></select>
+      </div>
+    </div>
+
+    <div id="rowCfAcct" style="display:none">
+      <label for="cfgCfAcct" id="lblCfAcct">Cloudflare Account ID:</label>
+      <input type="text" id="cfgCfAcct" placeholder="e.g. a1b2c3d4e5f6... (Cloudflare Dashboard → Workers AI → Use REST API)" autocomplete="off"/>
+    </div>
+
+    <div id="rowKey">
+      <label for="cfgKey"><span id="lblKey">API Key for Selected Provider:</span> <span id="keyState" style="color:var(--ok)"></span></label>
+      <div class="row">
+        <input type="password" id="cfgKey" placeholder="Paste your API key / token" autocomplete="off"/>
+        <button class="btn" id="btnToggleKey" style="flex:none" title="Show / Hide">👁️</button>
+      </div>
+      <div class="hint" id="vaultHint">Multi-AI Vault active: Pollinations works free without a key (or add a free enter.pollinations.ai key); Cloudflare Workers AI gives ~200 free FLUX.1 images/day with no card!</div>
+    </div>
+
+    <div id="rowOllama" style="display:none">
+      <label for="cfgOllamaUrl" id="lblOUrl">Local Image Server URL (Ollama / ComfyUI / Forge):</label>
+      <div class="row">
+        <input type="text" id="cfgOllamaUrl" value="http://127.0.0.1:11434"/>
+        <button class="btn" id="btnDetectOllama" style="flex:none">🔍 Detect Models</button>
+      </div>
+    </div>
+
+    <div>
+      <label for="cfgCustomModel" id="lblCustom">Custom Model ID (optional — overrides dropdown):</label>
+      <input type="text" id="cfgCustomModel" placeholder="e.g. @cf/black-forest-labs/flux-1-schnell, imagen-3.0-generate-002"/>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-t" id="secExp">📁 Export &amp; AI Auto-Save Folders</div>
+    <div class="grid2">
+      <div>
+        <label for="cfgExportMode" id="lblExpMode">Default Export Mode:</label>
+        <select id="cfgExportMode">
+          <option value="download">Instant Download (Default)</option>
+          <option value="custom_dir">Custom Folder Path</option>
+        </select>
+      </div>
+      <div id="rowExpDir" style="display:none">
+        <label for="cfgExportDir" id="lblExpDir">Custom Export Folder:</label>
+        <div class="row" style="gap:6px">
+          <input type="text" id="cfgExportDir" placeholder="C:\\Users\\You\\3DPrints\\Notebooks" style="flex:1"/>
+          <button class="btn" type="button" id="btnPickExpDir" style="flex:none;padding:7px 10px">📁</button>
+        </div>
+      </div>
+    </div>
+    <div>
+      <label for="cfgAiSaveDir" id="lblAiSaveDir">AI Art Auto-Save Folder (optional — auto-saves every AI cover as PNG):</label>
+      <div class="row" style="gap:6px">
+        <input type="text" id="cfgAiSaveDir" placeholder="C:\\Users\\You\\Pictures\\OrcaImage3MF_AI_Art" style="flex:1"/>
+        <button class="btn" type="button" id="btnPickAiDir" style="flex:none;padding:7px 10px">📁 Use Default Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="row" style="justify-content:flex-end">
+    <button class="btn primary" id="btnSaveCfg" style="flex:none">💾 Save Configuration</button>
+  </div>
+  <div id="cfgMsg" class="msg"></div>
+</div>
+<script>
+const INIT_CFG = """ + cfg_json + r""";
+const MODEL_CATALOG = {
+  pollinations: [
+    { id: "flux", label: "flux (Recommended — Free & Sharp)" },
+    { id: "turbo", label: "turbo (Fastest — Free)" },
+    { id: "zimage", label: "zimage (Stylized — Free)" }
+  ],
+  cloudflare: [
+    { id: "@cf/black-forest-labs/flux-1-schnell", label: "FLUX.1-schnell (Recommended — ~200 Free/day)" },
+    { id: "@cf/black-forest-labs/flux-2-klein-4b", label: "FLUX.2 Klein 4B (~95 Free/day)" },
+    { id: "@cf/stabilityai/stable-diffusion-xl-base-1.0", label: "Stable Diffusion XL 1.0 Base" }
+  ],
+  huggingface: [
+    { id: "black-forest-labs/FLUX.1-schnell", label: "FLUX.1-schnell (via fal-ai · HF Credits/PRO)" },
+    { id: "black-forest-labs/FLUX.1-dev", label: "FLUX.1-dev (via fal-ai · HF Credits/PRO)" },
+    { id: "stabilityai/stable-diffusion-3-medium", label: "Stable Diffusion 3 Medium (hf-inference)" }
+  ],
+  gemini: [
+    { id: "gemini-2.5-flash-image", label: "gemini-2.5-flash-image (Recommended — Nano Banana)" },
+    { id: "imagen-3.0-generate-002", label: "imagen-3.0-generate-002 (Imagen 3)" }
+  ],
+  openai: [
+    { id: "gpt-image-1", label: "gpt-image-1 (Recommended — Best Typography)" },
+    { id: "dall-e-3", label: "dall-e-3 (Classic HD)" }
+  ],
+  ollama_image: [
+    { id: "x/z-image-turbo", label: "x/z-image-turbo (Ollama Image — Fast)" },
+    { id: "x/flux2-klein", label: "x/flux2-klein (Ollama FLUX.2 Klein)" }
+  ]
+};
+
+if (INIT_CFG.lang === "pt") {
+  document.getElementById("txtTitle").textContent = "📓 Orca Image to 3MF Studio — Configurações";
+  document.getElementById("secAi").textContent = "🤖 Motor de Capas com IA (Modelos Reais de Imagem)";
+  document.getElementById("lblProv").textContent = "Provedor de IA Ativo:";
+  document.getElementById("lblModel").textContent = "Modelo Principal do Provedor:";
+  document.getElementById("lblCfAcct").textContent = "Account ID da Cloudflare:";
+  document.getElementById("lblKey").textContent = "Chave de API / Token do Provedor:";
+  document.getElementById("vaultHint").textContent = "Cofre Multi-IA ativo: Pollinations funciona grátis sem chave (ou use chave grátis de enter.pollinations.ai); Cloudflare Workers AI oferece ~200 imagens FLUX.1 grátis/dia sem cartão!";
+  document.getElementById("lblCustom").textContent = "Modelo customizado (opcional — sobrescreve a lista):";
+  document.getElementById("secExp").textContent = "📁 Pastas de Exportação & Capas IA";
+  document.getElementById("lblExpMode").textContent = "Modo de Exportação Padrão:";
+  document.getElementById("lblExpDir").textContent = "Pasta de Exportação (.3MF/.STL):";
+  document.getElementById("lblAiSaveDir").textContent = "Pasta para Salvar Capas IA (opcional — salva cada capa gerada em PNG):";
+  document.getElementById("btnPickAiDir").textContent = "📁 Usar Pasta Padrão";
+  document.getElementById("btnSaveCfg").textContent = "💾 Salvar Configurações";
+}
+
+const elProv = document.getElementById("cfgProvider");
+const elModel = document.getElementById("cfgModel");
+const elCustom = document.getElementById("cfgCustomModel");
+const elCfAcct = document.getElementById("cfgCfAcct");
+const elKey = document.getElementById("cfgKey");
+const elKeySt = document.getElementById("keyState");
+const elOUrl = document.getElementById("cfgOllamaUrl");
+const elExpMode = document.getElementById("cfgExportMode");
+const elExpDir = document.getElementById("cfgExportDir");
+const elAiSaveDir = document.getElementById("cfgAiSaveDir");
+const elMsg = document.getElementById("cfgMsg");
+
+const pendingKeys = { pollinations: "", cloudflare: "", huggingface: "", gemini: "", openai: "" };
+let prevProvider = INIT_CFG.ai_provider || "pollinations";
+
+function populateModels(pv, selectedId) {
+  elModel.innerHTML = "";
+  const list = MODEL_CATALOG[pv] || [];
+  list.forEach(m => {
+    const o = document.createElement("option");
+    o.value = m.id; o.textContent = m.label;
+    elModel.appendChild(o);
+  });
+  if (selectedId && list.some(m => m.id === selectedId)) elModel.value = selectedId;
+  else if (list.length) elModel.value = list[0].id;
+}
+
+function syncUI(keepModel) {
+  const pv = elProv.value || "pollinations";
+  const isO = pv === "ollama_image";
+  document.getElementById("rowCfAcct").style.display = (pv === "cloudflare") ? "block" : "none";
+  document.getElementById("rowKey").style.display = isO ? "none" : "block";
+  document.getElementById("rowOllama").style.display = isO ? "block" : "none";
+  document.getElementById("rowExpDir").style.display = (elExpMode.value === "custom_dir") ? "block" : "none";
+  populateModels(pv, keepModel ? elModel.value : (pv === INIT_CFG.ai_provider ? INIT_CFG.ai_model : ""));
+  const placeholders = {
+    pollinations: INIT_CFG.lang === "pt"
+      ? "Opcional — deixe vazio para usar grátis sem chave (ou cole chave enter.pollinations.ai)"
+      : "Optional — leave blank for instant free mode (or paste enter.pollinations.ai key)",
+    cloudflare: "Workers AI API Token (dash.cloudflare.com → Workers AI → Use REST API)",
+    huggingface: "hf_... (requires HF PRO or Inference Credits)",
+    gemini: "AIza... (Google AI Studio key with billing enabled)",
+    openai: "sk-... (OpenAI API key)"
+  };
+  elKey.value = pendingKeys[pv] || "";
+  const hasSaved = Boolean(INIT_CFG.has_keys && INIT_CFG.has_keys[pv]);
+  if (hasSaved && !elKey.value) {
+    elKeySt.textContent = INIT_CFG.lang === "pt" ? "(salva ✓ — deixe vazio para manter)" : "(saved ✓ — leave blank to keep)";
+    elKey.placeholder = "•••••••••••• (saved)";
+  } else if (pv === "pollinations" && !elKey.value) {
+    elKeySt.textContent = INIT_CFG.lang === "pt" ? "(opcional — grátis sem chave ✓)" : "(optional — works free without key ✓)";
+    elKey.placeholder = placeholders.pollinations;
+  } else {
+    elKeySt.textContent = "";
+    elKey.placeholder = placeholders[pv] || "Paste API key";
+  }
+}
+
+elProv.value = INIT_CFG.ai_provider || "pollinations";
+elCustom.value = INIT_CFG.ai_custom_model || "";
+elCfAcct.value = INIT_CFG.cloudflare_account_id || "";
+elOUrl.value = INIT_CFG.ollama_url || "http://127.0.0.1:11434";
+elExpMode.value = INIT_CFG.export_mode || "download";
+elExpDir.value = INIT_CFG.custom_export_dir || "";
+elAiSaveDir.value = INIT_CFG.ai_save_dir || "";
+syncUI(false);
+
+elProv.addEventListener("change", () => {
+  if (prevProvider in pendingKeys && elKey.value.trim()) pendingKeys[prevProvider] = elKey.value.trim();
+  prevProvider = elProv.value;
+  syncUI(false);
+});
+elExpMode.addEventListener("change", () => {
+  document.getElementById("rowExpDir").style.display = (elExpMode.value === "custom_dir") ? "block" : "none";
+});
+document.getElementById("btnToggleKey").addEventListener("click", () => {
+  elKey.type = elKey.type === "password" ? "text" : "password";
+});
+
+function postCfg(obj) {
+  const s = JSON.stringify(obj);
+  if (window.orca && typeof window.orca.postMessage === "function") window.orca.postMessage(s);
+  else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") window.chrome.webview.postMessage(s);
+}
+
+function buildPayload() {
+  const pv = elProv.value || "pollinations";
+  if (pv in pendingKeys && elKey.value.trim()) pendingKeys[pv] = elKey.value.trim();
+  const resolveKey = k => pendingKeys[k] ? pendingKeys[k] : (INIT_CFG.has_keys && INIT_CFG.has_keys[k] ? "__KEEP__" : "");
+  return {
+    ai_provider: pv,
+    ai_model: elModel.value || "",
+    ai_custom_model: elCustom.value.trim(),
+    cloudflare_account_id: elCfAcct.value.trim(),
+    key_pollinations: resolveKey("pollinations"),
+    key_cloudflare: resolveKey("cloudflare"),
+    key_huggingface: resolveKey("huggingface"),
+    key_gemini: resolveKey("gemini"),
+    key_openai: resolveKey("openai"),
+    ollama_url: elOUrl.value.trim() || "http://127.0.0.1:11434",
+    export_mode: elExpMode.value || "download",
+    custom_export_dir: elExpDir.value.trim(),
+    ai_save_dir: elAiSaveDir.value.trim(),
+    updated_at: Date.now()
+  };
+}
+
+document.getElementById("btnSaveCfg").addEventListener("click", () => {
+  const payload = buildPayload();
+  if (window.orca && typeof window.orca.saveConfig === "function") {
+    try { window.orca.saveConfig(payload); } catch (_) {}
+  }
+  postCfg(Object.assign({ action: "save_config", source: "config_ui" }, payload));
+  ["pollinations", "cloudflare", "huggingface", "gemini", "openai"].forEach(k => {
+    if (pendingKeys[k]) {
+      INIT_CFG.has_keys[k] = true;
+      pendingKeys[k] = "";
+    }
+  });
+  elKey.value = "";
+  syncUI(true);
+  elMsg.className = "msg ok";
+  elMsg.textContent = INIT_CFG.lang === "pt"
+    ? "✅ Configurações salvas no Cofre Multi-IA! Volte para a aba ✨ AI para gerar capas reais."
+    : "✅ Settings saved to Multi-AI Vault! Switch to the ✨ AI tab to generate real cover art.";
+});
+
+document.getElementById("btnPickExpDir").addEventListener("click", () => {
+  postCfg({ action: "pick_folder", target: "export_dir", initial_dir: elExpDir.value.trim() });
+});
+document.getElementById("btnPickAiDir").addEventListener("click", () => {
+  postCfg({ action: "pick_folder", target: "ai_save_dir", initial_dir: elAiSaveDir.value.trim() });
+});
+document.getElementById("btnDetectOllama").addEventListener("click", () => {
+  elMsg.className = "msg warn";
+  elMsg.textContent = "⏳ Checking local Ollama server...";
+  postCfg({ action: "ollama_list_models", ollama_url: elOUrl.value.trim() || "http://127.0.0.1:11434" });
+});
+
+window.__onHostMessage = function(raw) {
+  let msg = raw;
+  try { if (typeof raw === "string") msg = JSON.parse(raw); } catch (_) { return; }
+  if (msg && msg.type === "folder_picked") {
+    const d = msg.data || {};
+    if (d.path) {
+      if (d.target === "ai_save_dir") elAiSaveDir.value = d.path;
+      else if (d.target === "export_dir") elExpDir.value = d.path;
+      elMsg.className = "msg ok";
+      elMsg.textContent = (INIT_CFG.lang === "pt" ? "📁 Pasta selecionada: " : "📁 Folder selected: ") + d.path;
+    }
+    return;
+  }
+  if (msg && msg.type === "ollama_models_result") {
+    const d = msg.data || {};
+    if (d.ok && Array.isArray(d.models) && d.models.length) {
+      MODEL_CATALOG.ollama_image = d.models.map(m => ({ id: m, label: m + " (Local Ollama)" }));
+      if (elProv.value === "ollama_image") populateModels("ollama_image", d.models[0]);
+      elMsg.className = "msg ok";
+      elMsg.textContent = "✅ Found " + d.models.length + " local model(s): " + d.models.slice(0, 4).join(", ");
+    } else {
+      elMsg.className = "msg warn";
+      elMsg.textContent = "⚠️ " + (d.error || "No local Ollama models found. Run 'ollama serve' first.");
+    }
+  }
+};
+window.__orca_on_message = window.__onHostMessage;
+</script>
+</body>
+</html>"""
+
+
+
 # =============================================================================
 # 5. Controller & v1.1 Studio UI (7 Languages, Ultrawide + HiDPI + 3D Preview)
 # =============================================================================
@@ -1186,11 +2130,15 @@ class Image3MFController:
         if ShpPolygon is not None:
             tags.append("Shapely")
         eng_badge = " · ".join(tags)
+        ai_presets_json = json.dumps(AI_PROMPT_PRESETS, ensure_ascii=False)
+        ai_cfg_json = json.dumps(Image3MFConfigStore.public_summary(), ensure_ascii=False)
         return (
             PANEL_HTML.replace("__INIT_LANG__", detect_host_lang())
             .replace("__VER__", PLUGIN_VERSION)
             .replace("__ENG__", eng_badge)
             .replace("__ORCA_FILAMENTS__", fils_json)
+            .replace("__AI_PRESETS__", ai_presets_json)
+            .replace("__AI_CONFIG__", ai_cfg_json)
         )
 
     @classmethod
@@ -1231,8 +2179,109 @@ class Image3MFController:
             cls._dock_handle = None
 
     @classmethod
-    def handle_message(cls, data: Dict[str, Any], post_fn: Any) -> Dict[str, Any]:
+    def handle_message(cls, data: Dict[str, Any], post_fn: Any, cap: Any = None) -> Dict[str, Any]:
         act = str(data.get("action", ""))
+        if act == "init":
+            resp = {"type": "init_ready", "ok": True, "ai_config": Image3MFConfigStore.public_summary(), "orca_filaments": read_orca_filaments()}
+            post_fn(resp)
+            return resp
+        if act == "get_ai_config":
+            resp = {"type": "ai_config_result", "ok": True, "data": Image3MFConfigStore.public_summary()}
+            post_fn(resp)
+            return resp
+        if act == "save_config" or data.get("type") == "save_config":
+            Image3MFConfigStore.save(data, cap=cap)
+            summary = Image3MFConfigStore.public_summary()
+            if cls._dock_handle is not None and hasattr(cls._dock_handle, "post"):
+                try:
+                    cls._dock_handle.post(json.dumps({"type": "ai_config_result", "data": summary}))
+                except Exception:
+                    pass
+            resp = {"type": "ai_config_result", "ok": True, "data": summary}
+            post_fn(resp)
+            return resp
+        if act == "ollama_list_models":
+            o_url = str(data.get("ollama_url") or Image3MFConfigStore.load(cap).get("ollama_url") or "http://127.0.0.1:11434")
+            _ensure_ai_network_permission(o_url)
+            def _run_ollama() -> None:
+                try:
+                    res = _ollama_list_local_models(o_url)
+                except Exception as exc:
+                    res = {"ok": False, "models": [], "error": str(exc)}
+                post_fn({"type": "ollama_models_result", "data": res})
+            try:
+                threading.Thread(target=_run_ollama, daemon=True).start()
+                return {"ok": True, "async": True}
+            except Exception:
+                _run_ollama()
+                return {"ok": True}
+        if act == "pick_folder":
+            target = str(data.get("target") or "ai_save_dir")
+            home = os.path.expanduser("~")
+            if target == "ai_save_dir":
+                base_dir = os.path.join(home, "Pictures") if os.path.isdir(os.path.join(home, "Pictures")) else home
+                chosen = os.path.join(base_dir, "OrcaImage3MF_AI_Art")
+            else:
+                base_dir = os.path.join(home, "Documents") if os.path.isdir(os.path.join(home, "Documents")) else home
+                chosen = os.path.join(base_dir, "OrcaImage3MF_Exports")
+            try:
+                os.makedirs(chosen, exist_ok=True)
+            except Exception:
+                pass
+            resp = {"type": "folder_picked", "ok": True, "data": {"target": target, "path": chosen}}
+            post_fn(resp)
+            return resp
+        if act == "ai_generate_image":
+            cfg_now = Image3MFConfigStore.load(cap)
+            merged_req = {
+                "provider": str(data.get("provider") or cfg_now.get("ai_provider") or "cloudflare"),
+                "api_key": str(data.get("api_key") or Image3MFConfigStore.active_key(cfg_now) or ""),
+                "cloudflare_account_id": str(data.get("cloudflare_account_id") or cfg_now.get("cloudflare_account_id") or ""),
+                "model": str(data.get("model") or Image3MFConfigStore.active_model(cfg_now) or ""),
+                "ollama_url": str(data.get("ollama_url") or cfg_now.get("ollama_url") or "http://127.0.0.1:11434"),
+                "prompt": str(data.get("prompt") or ""),
+            }
+            o_url = merged_req["ollama_url"]
+            prov = merged_req["provider"].strip().lower()
+            _ensure_ai_network_permission(o_url if prov.startswith("ollama") else "")
+            ai_save_dir = str(data.get("ai_save_dir") or cfg_now.get("ai_save_dir") or "").strip()
+            def _run_ai_gen() -> None:
+                try:
+                    res = _ai_generate_image(merged_req)
+                    if isinstance(res, dict) and res.get("ok") and res.get("data_url") and ai_save_dir:
+                        try:
+                            os.makedirs(ai_save_dir, exist_ok=True)
+                            durl = str(res["data_url"])
+                            if "," in durl:
+                                hdr, b64_body = durl.split(",", 1)
+                                raw_img = base64.b64decode(b64_body)
+                                ts = time.strftime("%Y%m%d_%H%M%S")
+                                pv_slug = re.sub(r"[^a-z0-9]+", "_", str(merged_req.get("provider") or "ai").lower()).strip("_") or "ai"
+                                out_name = f"ai_art_{ts}_{pv_slug}.png"
+                                out_path = os.path.join(ai_save_dir, out_name)
+                                if PILImage is not None:
+                                    PILImage.open(io.BytesIO(raw_img)).convert("RGBA").save(out_path, format="PNG")
+                                else:
+                                    ext = "jpg" if "jpeg" in hdr.lower() else ("webp" if "webp" in hdr.lower() else "png")
+                                    out_name = f"ai_art_{ts}_{pv_slug}.{ext}"
+                                    out_path = os.path.join(ai_save_dir, out_name)
+                                    with open(out_path, "wb") as _fh:
+                                        _fh.write(raw_img)
+                                res["saved_path"] = out_path
+                                res["saved_filename"] = out_name
+                                base_note = str(res.get("note") or "Generated!").rstrip()
+                                res["note"] = f"{base_note} · 💾 Saved: {out_name}"
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                post_fn({"type": "ai_image_result", "data": res})
+            try:
+                threading.Thread(target=_run_ai_gen, daemon=True).start()
+                return {"ok": True, "async": True}
+            except Exception:
+                _run_ai_gen()
+                return {"ok": True}
         try:
             if act == "quantize":
                 w = int(data.get("w", 0)); h = int(data.get("h", 0))
@@ -1249,7 +2298,8 @@ class Image3MFController:
                 rm_bg = bool(data.get("remove_bg", True))
                 bg_tol = float(data.get("bg_tol", 28.0))
                 min_sp = int(max(1, round(float(data.get("min_speck_px", 4)))))
-                lbl, pal, fg = ImageQuantizer.quantize(rgba, n_colors=n_cols, remove_bg=rm_bg, bg_tolerance=bg_tol, min_speck_px=min_sp)
+                with _ENGINE_LOCK:
+                    lbl, pal, fg = ImageQuantizer.quantize(rgba, n_colors=n_cols, remove_bg=rm_bg, bg_tolerance=bg_tol, min_speck_px=min_sp)
                 fg_fill = float(np.mean(fg)) if fg.size else 0.5
                 cls._state = {"label_map": lbl, "palette": pal, "w": w, "h": h, "fg_fill": fg_fill}
 
@@ -1291,29 +2341,46 @@ class Image3MFController:
                 fmt = str(data.get("format", "3mf")).lower()
                 kc_pos = str(data.get("keychain_pos", "none"))
                 kc_xy = (float(data.get("kc_x", 0.5)), float(data.get("kc_y", -0.10))) if kc_pos == "custom" else None
-                md = Image3MFEngine.build_model_parts(
-                    label_map=lbl, colors_hex=hexes, color_heights=heights,
-                    size_mm=float(data.get("size_mm", 80.0)),
-                    base_height_mm=float(data.get("base_height_mm", 1.6)),
-                    print_mode=str(data.get("print_mode", "face_down")),
-                    base_color_idx=int(data.get("base_color_idx", 0)),
-                    keychain_pos=kc_pos,
-                    backing_shape=str(data.get("backing_shape", "contour")),
-                    backing_margin_mm=float(data.get("backing_margin_mm", 3.8)),
-                    backing_hex=str(data.get("backing_hex", "#FFFFFF")),
-                    pocket_preset=str(data.get("pocket_preset", "none")),
-                    pocket_diam_mm=float(data.get("pocket_diam_mm", 25.6)),
-                    pocket_depth_mm=float(data.get("pocket_depth_mm", 0.8)),
-                    pocket_embedded=bool(data.get("pocket_embedded", False)),
-                    layer_height_mm=float(data.get("layer_height_mm", 0.20)),
-                    pocket_offset_xy=(float(data.get("pocket_dx", 0.0)), float(data.get("pocket_dy", 0.0))),
-                    kc_custom_xy=kc_xy,
-                )
-                raw = Image3MFEngine.export_stl_bytes(md) if fmt == "stl" else Image3MFEngine.export_3mf_bytes(md, hexes, "Image3MF")
+                with _ENGINE_LOCK:
+                    md = Image3MFEngine.build_model_parts(
+                        label_map=lbl, colors_hex=hexes, color_heights=heights,
+                        size_mm=float(data.get("size_mm", 80.0)),
+                        base_height_mm=float(data.get("base_height_mm", 1.6)),
+                        print_mode=str(data.get("print_mode", "face_down")),
+                        base_color_idx=int(data.get("base_color_idx", 0)),
+                        keychain_pos=kc_pos,
+                        backing_shape=str(data.get("backing_shape", "contour")),
+                        backing_margin_mm=float(data.get("backing_margin_mm", 3.8)),
+                        backing_hex=str(data.get("backing_hex", "#FFFFFF")),
+                        pocket_preset=str(data.get("pocket_preset", "none")),
+                        pocket_diam_mm=float(data.get("pocket_diam_mm", 25.6)),
+                        pocket_depth_mm=float(data.get("pocket_depth_mm", 0.8)),
+                        pocket_embedded=bool(data.get("pocket_embedded", False)),
+                        layer_height_mm=float(data.get("layer_height_mm", 0.20)),
+                        pocket_offset_xy=(float(data.get("pocket_dx", 0.0)), float(data.get("pocket_dy", 0.0))),
+                        kc_custom_xy=kc_xy,
+                    )
+                    raw = Image3MFEngine.export_stl_bytes(md) if fmt == "stl" else Image3MFEngine.export_3mf_bytes(md, hexes, "Image3MF")
+                fname = f"orca_image_3mf.{fmt}"
+                saved_path = ""
+                cfg_exp = Image3MFConfigStore.load(cap)
+                if str(cfg_exp.get("export_mode") or "download").strip().lower() == "custom_dir":
+                    cdir = str(cfg_exp.get("custom_export_dir") or "").strip()
+                    if cdir:
+                        try:
+                            target_dir = os.path.expanduser(cdir)
+                            os.makedirs(target_dir, exist_ok=True)
+                            target_path = os.path.join(target_dir, fname)
+                            with open(target_path, "wb") as _ef:
+                                _ef.write(raw)
+                            saved_path = target_path
+                        except Exception:
+                            saved_path = ""
                 resp = {
-                    "type": "export_ready", "ok": True, "filename": f"orca_image_3mf.{fmt}",
+                    "type": "export_ready", "ok": True, "filename": fname,
                     "mime": "model/stl" if fmt == "stl" else "model/3mf",
-                    "b64": base64.b64encode(raw).decode("ascii"),
+                    "b64": "" if saved_path else base64.b64encode(raw).decode("ascii"),
+                    "saved_path": saved_path,
                     "meta": {"size_mm": md["size_mm"], "parts": len(md["parts"]), "tris": md["total_tris"], "open_edges": md["open_edges"], "engine": md["engine"]},
                     "pause_notices": md["pause_notices"],
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -1403,6 +2470,24 @@ details.adv[open] summary{margin-bottom:7px;}
 .status.err{display:block;background:var(--err-bg);border:1px solid var(--err-bd);color:var(--err-fg);}
 .warn-box{display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:var(--warn-bg);border:1px solid var(--warn-bd);color:var(--warn-fg);font-size:10.5px;}
 .info-box{display:none;margin-top:5px;padding:6px 8px;border-radius:6px;background:var(--info-bg);border:1px solid var(--info-bd);color:var(--info-fg);font-size:10.5px;}
+
+.src-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;}
+.src-tab{padding:7px 10px;border-radius:8px;border:1px solid var(--im-border);background:var(--im-surf);color:var(--im-fg);font-size:11.5px;font-weight:700;cursor:pointer;text-align:center;transition:.15s;}
+.src-tab.active{background:var(--accent-bg);border-color:var(--accent);color:var(--accent-hi);}
+.ai-pane{display:none;background:var(--im-surf);border:1px solid var(--im-border);border-radius:9px;padding:10px;margin-bottom:8px;}
+.ai-pane.show{display:block;}
+.ai-prov-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;background:var(--im-card);border:1px solid var(--im-border-soft);border-radius:7px;padding:6px 8px;margin-bottom:8px;font-size:11px;}
+.ai-prov-pill{font-weight:700;color:var(--accent-hi);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.ai-textarea{width:100%;min-height:66px;resize:vertical;border-radius:6px;border:1px solid var(--im-border);background:var(--im-card);color:var(--im-fg);padding:6px 8px;font-size:11px;font-family:inherit;line-height:1.4;}
+.ai-status{display:none;margin-top:7px;padding:7px 9px;border-radius:7px;font-size:11px;line-height:1.4;}
+.ai-status.ok{display:block;background:var(--ok-bg);border:1px solid var(--ok-bd);color:var(--ok-fg);}
+.ai-status.err{display:block;background:var(--err-bg);border:1px solid var(--err-bd);color:var(--err-fg);}
+.ai-status.info{display:block;background:var(--info-bg);border:1px solid var(--info-bd);color:var(--info-fg);}
+.btn-ai{background:linear-gradient(135deg,#06b6d4,#8b5cf6);color:#fff;border:none;font-weight:700;}
+.btn-ai:hover{filter:brightness(1.08);}
+.btn-ai:disabled{opacity:.6;cursor:wait;}
+.btn-del{background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.42);color:#fca5a5;}
+.btn-del:hover{background:rgba(239,68,68,.24);}
 </style></head><body>
 <div class="app-shell">
 <div class="hdr">
@@ -1427,13 +2512,61 @@ details.adv[open] summary{margin-bottom:7px;}
 
 <div class="card">
   <div class="card-t">
-    <span data-i18n="sec_src">1. Source Image &amp; Interactive Loop/NFC Placement</span>
-    <button type="button" class="btn btn-sec" id="btnSample" data-i18n="btn_sample">✨ Try Sample</button>
+    <span data-i18n="sec_src">1. Source Image / AI Art &amp; Loop/NFC Placement</span>
+    <div style="display:flex;gap:5px;align-items:center;">
+      <button type="button" class="btn btn-sec" id="btnSaveImg" style="display:none;padding:4px 8px;font-size:11px;" title="Download current image as PNG" data-i18n="btn_save_png">💾 PNG</button>
+      <button type="button" class="btn btn-del" id="btnRemoveImg" style="display:none;padding:4px 8px;font-size:11px;" title="Remove current image" data-i18n="btn_remove_img">🗑️ Remove</button>
+      <button type="button" class="btn btn-sec" id="btnSample" data-i18n="btn_sample">✨ Try Sample</button>
+    </div>
   </div>
-  <div class="drop" id="dropZone">
-    <strong data-i18n="drop_t">Drop PNG / JPG / WebP / SVG or click to browse</strong>
-    <div style="font-size:10px;color:var(--im-muted);margin-top:2px;" data-i18n="drop_s">C++ Marching Squares + Shapely + manifold3d CSG · 100% offline</div>
-    <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none;">
+  <div class="src-tabs">
+    <button type="button" class="src-tab active" id="tabSrcUpload" data-i18n="tab_upload">📁 Upload Image</button>
+    <button type="button" class="src-tab" id="tabSrcAi" data-i18n="tab_ai">✨ AI Art Studio</button>
+  </div>
+  <div id="uploadPane">
+    <div class="drop" id="dropZone">
+      <strong data-i18n="drop_t">Drop PNG / JPG / WebP / SVG or click to browse</strong>
+      <div style="font-size:10px;color:var(--im-muted);margin-top:2px;" data-i18n="drop_s">C++ Marching Squares + Shapely + manifold3d CSG · 100% offline</div>
+      <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none;">
+    </div>
+  </div>
+  <div class="ai-pane" id="aiPane">
+    <div class="ai-prov-bar">
+      <span class="ai-prov-pill" id="aiProvBadge">⚡ Cloudflare AI · flux-1-schnell</span>
+      <div style="display:flex;gap:4px;align-items:center;">
+        <span style="font-size:10px;color:var(--im-muted);" data-i18n="ai_cfg_hint">Configure in Plugins → Configuration</span>
+        <button type="button" class="btn btn-sec" id="btnAiRefreshCfg" style="padding:2px 6px;font-size:10px;" title="Refresh AI Config">🔄</button>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label class="lbl" data-i18n="lbl_ai_preset">3D-Print Prompt Preset</label>
+        <select id="selAiPreset"></select>
+      </div>
+      <div>
+        <label class="lbl" data-i18n="lbl_ai_pal">AI Palette</label>
+        <select id="selAiPalette">
+          <option value="4color" selected>4-Color AMS</option>
+          <option value="2color">2-Color B&amp;W</option>
+          <option value="6color">6-Color Vibrant</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:6px;">
+      <label class="lbl" data-i18n="lbl_ai_subject">Subject / Theme</label>
+      <input type="text" id="txtAiSubject" placeholder="e.g. cute corgi wearing sunglasses, retro astronaut cat">
+    </div>
+    <details class="adv" id="aiPromptDetails" style="margin-top:6px;">
+      <summary data-i18n="lbl_ai_edit_prompt">Edit Full Prompt (Pre-configured for 3D Print)</summary>
+      <div style="margin-top:6px;">
+        <textarea id="txtAiPrompt" class="ai-textarea"></textarea>
+      </div>
+    </details>
+    <div style="display:grid;grid-template-columns:1fr auto;gap:6px;margin-top:8px;">
+      <button type="button" class="btn btn-ai" id="btnAiGen" data-i18n="btn_ai_gen">✨ Generate 3D-Ready Art</button>
+      <button type="button" class="btn btn-sec" id="btnAiCopy" data-i18n="btn_ai_copy">📋 Copy Prompt</button>
+    </div>
+    <div class="ai-status" id="aiStatus"></div>
   </div>
   <div class="prev-wrap">
     <div class="prev-box">
@@ -1475,10 +2608,10 @@ details.adv[open] summary{margin-bottom:7px;}
     <summary>⚙️ Advanced Quantization (Detail, Specks &amp; BG Tolerance)</summary>
     <div class="row3">
       <div><label class="lbl" data-i18n="lbl_res">Detail (px)</label>
-        <select id="resPx"><option value="128">128 (Fast)</option><option value="160" selected>160 (Balanced)</option><option value="200">200 (High)</option><option value="240">240 (Ultra)</option></select>
+        <select id="resPx"><option value="128">128 (Fast)</option><option value="160">160 (Balanced)</option><option value="200" selected>200 (High)</option><option value="240">240 (Ultra)</option></select>
       </div>
       <div><label class="lbl" data-i18n="lbl_speck">Ignore Specks (px)</label><input type="number" id="minSpeck" min="1" max="30" value="4"></div>
-      <div><label class="lbl" data-i18n="lbl_bgtol">BG Cut Tolerance</label><input type="number" id="bgTol" min="5" max="90" value="28"></div>
+      <div><label class="lbl" data-i18n="lbl_bgtol">BG Cut Tolerance</label><input type="number" id="bgTol" min="5" max="90" value="22"></div>
     </div>
   </details>
 </div>
@@ -1563,14 +2696,18 @@ details.adv[open] summary{margin-bottom:7px;}
 
 <script>
 const ORCA_FILAMENTS = __ORCA_FILAMENTS__;
+const AI_PROMPT_PRESETS = __AI_PRESETS__;
+let aiConfig = __AI_CONFIG__;
+let lastImageDataUrl = "";
+let aiPromptManual = false;
 const I18N = {
-  en:{sec_src:"1. Source Image & Interactive Loop/NFC Placement",btn_sample:"✨ Try Sample",drop_t:"Drop PNG / JPG / WebP / SVG or click to browse",drop_s:"C++ Marching Squares + Shapely + manifold3d CSG · 100% offline",lbl_orig:"Original",sec_col:"2. Color Quantization & Filaments",btn_match:"🧵 Match Orca Filaments",lbl_ncolors:"Colors (2-20)",lbl_res:"Detail (px)",lbl_speck:"Ignore Specks (px)",lbl_rmbg:"Auto-remove background",lbl_bgtol:"BG Cut Tolerance",sec_geo:"3. Backing Shape, Print Mode, Loop & NFC",lbl_backing:"Backing / Base Shape",lbl_mode:"Print Mode",lbl_size:"Longest Side (mm)",lbl_keychain:"Keychain Loop",lbl_pocket:"NFC Tag / Magnet Pocket",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export Single .STL"},
-  pt:{sec_src:"1. Imagem & Posicionamento Livre da Argola/NFC",btn_sample:"✨ Testar Exemplo",drop_t:"Arraste PNG / JPG / WebP / SVG ou clique para abrir",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Cores & Filamentos",btn_match:"🧵 Combinar Filamentos Orca",lbl_ncolors:"Cores (2-20)",lbl_res:"Detalhe (px)",lbl_speck:"Ignorar Pontos (px)",lbl_rmbg:"Remover fundo automaticamente",lbl_bgtol:"Tolerância de Fundo",sec_geo:"3. Base de Contorno, Modo, Argola & NFC",lbl_backing:"Formato da Base (Une Letras Soltas)",lbl_mode:"Modo de Impressão",lbl_size:"Maior Lado (mm)",lbl_keychain:"Argola de Chaveiro",lbl_pocket:"Cavidade NFC / Ímã",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL Único"},
-  es:{sec_src:"1. Imagen y Posición Libre de Anilla/NFC",btn_sample:"✨ Probar Ejemplo",drop_t:"Suelta PNG / JPG / WebP / SVG o haz clic",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Colores y Filamentos",btn_match:"🧵 Igualar Filamentos Orca",lbl_ncolors:"Colores (2-20)",lbl_res:"Detalle (px)",lbl_speck:"Ignorar Puntos",lbl_rmbg:"Quitar fondo automáticamente",lbl_bgtol:"Tolerancia Fondo",sec_geo:"3. Base, Modo, Anilla y NFC",lbl_backing:"Forma de Base",lbl_mode:"Modo de Impresión",lbl_size:"Lado Mayor (mm)",lbl_keychain:"Anilla Llavero",lbl_pocket:"Hueco NFC / Imán",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
-  de:{sec_src:"1. Bild & Freie Ösen-/NFC-Positionierung",btn_sample:"✨ Beispiel testen",drop_t:"PNG / JPG / WebP / SVG ablegen oder klicken",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Farben & Filamente",btn_match:"🧵 Orca-Filamente abgleichen",lbl_ncolors:"Farben (2-20)",lbl_res:"Detail (px)",lbl_speck:"Flecken ignorieren",lbl_rmbg:"Hintergrund automatisch entfernen",lbl_bgtol:"Hintergrund-Toleranz",sec_geo:"3. Basisform, Druckmodus, Öse & NFC",lbl_backing:"Basisform",lbl_mode:"Druckmodus",lbl_size:"Längste Seite (mm)",lbl_keychain:"Schlüsselring-Öse",lbl_pocket:"NFC-Tag / Magnetfach",btn_3mf:"⬇️ Multicolor .3MF exportieren",btn_stl:"⬇️ .STL exportieren"},
-  fr:{sec_src:"1. Image & Placement Libre Anneau/NFC",btn_sample:"✨ Essayer l'exemple",drop_t:"Déposez PNG / JPG / WebP / SVG ou cliquez",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% hors ligne",lbl_orig:"Original",sec_col:"2. Couleurs & Filaments",btn_match:"🧵 Assortir Filaments Orca",lbl_ncolors:"Couleurs (2-20)",lbl_res:"Détail (px)",lbl_speck:"Ignorer Taches",lbl_rmbg:"Supprimer le fond",lbl_bgtol:"Tolérance Fond",sec_geo:"3. Base, Mode, Anneau & NFC",lbl_backing:"Forme de Base",lbl_mode:"Mode d'Impression",lbl_size:"Plus Grand Côté (mm)",lbl_keychain:"Anneau Porte-Clés",lbl_pocket:"Logement NFC / Aimant",btn_3mf:"⬇️ Exporter .3MF Multicouleur",btn_stl:"⬇️ Exporter .STL"},
-  zh:{sec_src:"1. 源图像与自由拖拽挂环/NFC",btn_sample:"✨ 试用示例",drop_t:"拖放 PNG / JPG / WebP / SVG 或点击浏览",drop_s:"C++ 矢量轮廓 + Shapely + manifold3d · 100% 离线",lbl_orig:"原图",sec_col:"2. 色彩量化与耗材",btn_match:"🧵 匹配 Orca 耗材",lbl_ncolors:"颜色数 (2-20)",lbl_res:"细节 (px)",lbl_speck:"忽略噪点",lbl_rmbg:"自动去背景",lbl_bgtol:"背景容差",sec_geo:"3. 底板形状、模式、挂环与 NFC",lbl_backing:"底板形状（连接独立字母）",lbl_mode:"打印模式",lbl_size:"最长边 (mm)",lbl_keychain:"钥匙扣挂环",lbl_pocket:"NFC 标签 / 磁铁槽",btn_3mf:"⬇️ 导出多色 .3MF",btn_stl:"⬇️ 导出 .STL"},
-  ja:{sec_src:"1. 画像と自由配置ループ/NFC",btn_sample:"✨ サンプル試用",drop_t:"PNG / JPG / WebP / SVG をドロップまたはクリック",drop_s:"C++ ベクター輪郭 + Shapely + manifold3d · 完全オフライン",lbl_orig:"元画像",sec_col:"2. 減色・フィラメント",btn_match:"🧵 Orcaフィラメント一致",lbl_ncolors:"色数 (2-20)",lbl_res:"解像度 (px)",lbl_speck:"ノイズ除去",lbl_rmbg:"背景を自動削除",lbl_bgtol:"背景しきい値",sec_geo:"3. ベース形状・モード・ループ・NFC",lbl_backing:"ベース形状（分離文字を連結）",lbl_mode:"印刷モード",lbl_size:"長辺 (mm)",lbl_keychain:"キーホルダーループ",lbl_pocket:"NFCタグ / 磁石ポケット",btn_3mf:"⬇️ マルチカラー .3MF 出力",btn_stl:"⬇️ .STL 出力"}
+  en:{sec_src:"1. Source Image / AI Art & Loop/NFC Placement",btn_sample:"✨ Try Sample",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ 削除",btn_remove_img:"🗑️ 删除",btn_remove_img:"🗑️ Supprimer",btn_remove_img:"🗑️ Entfernen",btn_remove_img:"🗑️ Quitar",btn_remove_img:"🗑️ Remover",btn_remove_img:"🗑️ Remove",tab_upload:"📁 Upload Image",tab_ai:"✨ AI Art Studio",ai_cfg_hint:"Configure in Plugins → Configuration",lbl_ai_preset:"3D-Print Prompt Preset",lbl_ai_pal:"AI Palette",lbl_ai_subject:"Subject / Theme",lbl_ai_edit_prompt:"Edit Full Prompt (Pre-configured for 3D Print)",btn_ai_gen:"✨ Generate 3D-Ready Art",btn_ai_copy:"📋 Copy Prompt",drop_t:"Drop PNG / JPG / WebP / SVG or click to browse",drop_s:"C++ Marching Squares + Shapely + manifold3d CSG · 100% offline",lbl_orig:"Original",sec_col:"2. Color Quantization & Filaments",btn_match:"🧵 Match Orca Filaments",lbl_ncolors:"Colors (2-20)",lbl_res:"Detail (px)",lbl_speck:"Ignore Specks (px)",lbl_rmbg:"Auto-remove background",lbl_bgtol:"BG Cut Tolerance",sec_geo:"3. Backing Shape, Print Mode, Loop & NFC",lbl_backing:"Backing / Base Shape",lbl_mode:"Print Mode",lbl_size:"Longest Side (mm)",lbl_keychain:"Keychain Loop",lbl_pocket:"NFC Tag / Magnet Pocket",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export Single .STL"},
+  pt:{sec_src:"1. Imagem / Arte IA & Posicionamento Livre",btn_sample:"✨ Testar Exemplo",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ Remover",tab_upload:"📁 Enviar Imagem",tab_ai:"✨ Estúdio de IA",ai_cfg_hint:"Configure em Plugins → Configuração",lbl_ai_preset:"Estilo de Prompt (3D)",lbl_ai_pal:"Paleta IA",lbl_ai_subject:"Tema / Assunto",lbl_ai_edit_prompt:"Editar Prompt Completo (Pré-configurado p/ 3D)",btn_ai_gen:"✨ Gerar Arte p/ Impressão 3D",btn_ai_copy:"📋 Copiar Prompt",drop_t:"Arraste PNG / JPG / WebP / SVG ou clique para abrir",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Cores & Filamentos",btn_match:"🧵 Combinar Filamentos Orca",lbl_ncolors:"Cores (2-20)",lbl_res:"Detalhe (px)",lbl_speck:"Ignorar Pontos (px)",lbl_rmbg:"Remover fundo automaticamente",lbl_bgtol:"Tolerância de Fundo",sec_geo:"3. Base de Contorno, Modo, Argola & NFC",lbl_backing:"Formato da Base (Une Letras Soltas)",lbl_mode:"Modo de Impressão",lbl_size:"Maior Lado (mm)",lbl_keychain:"Argola de Chaveiro",lbl_pocket:"Cavidade NFC / Ímã",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL Único"},
+  es:{sec_src:"1. Imagen / Arte IA y Posición de Anilla/NFC",btn_sample:"✨ Probar Ejemplo",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ Quitar",tab_upload:"📁 Subir Imagen",tab_ai:"✨ Estudio IA",ai_cfg_hint:"Configurar en Plugins → Configuración",lbl_ai_preset:"Estilo de Prompt (3D)",lbl_ai_pal:"Paleta IA",lbl_ai_subject:"Tema / Asunto",lbl_ai_edit_prompt:"Editar Prompt Completo (Optimizado 3D)",btn_ai_gen:"✨ Generar Arte 3D",btn_ai_copy:"📋 Copiar Prompt",drop_t:"Suelta PNG / JPG / WebP / SVG o haz clic",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Colores y Filamentos",btn_match:"🧵 Igualar Filamentos Orca",lbl_ncolors:"Colores (2-20)",lbl_res:"Detalle (px)",lbl_speck:"Ignorar Puntos",lbl_rmbg:"Quitar fondo automáticamente",lbl_bgtol:"Tolerancia Fondo",sec_geo:"3. Base, Modo, Anilla y NFC",lbl_backing:"Forma de Base",lbl_mode:"Modo de Impresión",lbl_size:"Lado Mayor (mm)",lbl_keychain:"Anilla Llavero",lbl_pocket:"Hueco NFC / Imán",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL"},
+  de:{sec_src:"1. Bild / KI-Kunst & Ösen-/NFC-Position",btn_sample:"✨ Beispiel testen",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ Entfernen",tab_upload:"📁 Bild hochladen",tab_ai:"✨ KI-Kunststudio",ai_cfg_hint:"In Plugins → Konfiguration einrichten",lbl_ai_preset:"3D-Druck Prompt-Vorlage",lbl_ai_pal:"KI-Palette",lbl_ai_subject:"Motiv / Thema",lbl_ai_edit_prompt:"Vollständigen Prompt bearbeiten (3D-optimiert)",btn_ai_gen:"✨ 3D-Kunst generieren",btn_ai_copy:"📋 Prompt kopieren",drop_t:"PNG / JPG / WebP / SVG ablegen oder klicken",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% offline",lbl_orig:"Original",sec_col:"2. Farben & Filamente",btn_match:"🧵 Orca-Filamente abgleichen",lbl_ncolors:"Farben (2-20)",lbl_res:"Detail (px)",lbl_speck:"Flecken ignorieren",lbl_rmbg:"Hintergrund automatisch entfernen",lbl_bgtol:"Hintergrund-Toleranz",sec_geo:"3. Basisform, Druckmodus, Öse & NFC",lbl_backing:"Basisform",lbl_mode:"Druckmodus",lbl_size:"Längste Seite (mm)",lbl_keychain:"Schlüsselring-Öse",lbl_pocket:"NFC-Tag / Magnetfach",btn_3mf:"⬇️ Multicolor .3MF exportieren",btn_stl:"⬇️ .STL exportieren"},
+  fr:{sec_src:"1. Image / Art IA & Placement Anneau/NFC",btn_sample:"✨ Essayer l'exemple",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ Supprimer",tab_upload:"📁 Importer Image",tab_ai:"✨ Studio Art IA",ai_cfg_hint:"Configurer dans Plugins → Configuration",lbl_ai_preset:"Style de Prompt (3D)",lbl_ai_pal:"Palette IA",lbl_ai_subject:"Sujet / Thème",lbl_ai_edit_prompt:"Modifier le Prompt complet (Optimisé 3D)",btn_ai_gen:"✨ Générer Art 3D",btn_ai_copy:"📋 Copier Prompt",drop_t:"Déposez PNG / JPG / WebP / SVG ou cliquez",drop_s:"C++ Marching Squares + Shapely + manifold3d · 100% hors ligne",lbl_orig:"Original",sec_col:"2. Couleurs & Filaments",btn_match:"🧵 Assortir Filaments Orca",lbl_ncolors:"Couleurs (2-20)",lbl_res:"Détail (px)",lbl_speck:"Ignorer Taches",lbl_rmbg:"Supprimer le fond",lbl_bgtol:"Tolérance Fond",sec_geo:"3. Base, Mode, Anneau & NFC",lbl_backing:"Forme de Base",lbl_mode:"Mode d'Impression",lbl_size:"Plus Grand Côté (mm)",lbl_keychain:"Anneau Porte-Clés",lbl_pocket:"Logement NFC / Aimant",btn_3mf:"⬇️ Exporter .3MF Multicouleur",btn_stl:"⬇️ Exporter .STL"},
+  zh:{sec_src:"1. 图像 / AI 创作与挂环/NFC定位",btn_sample:"✨ 试用示例",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ 删除",tab_upload:"📁 上传图片",tab_ai:"✨ AI 绘图工坊",ai_cfg_hint:"请在 插件 → 配置 中设置 API",lbl_ai_preset:"3D 打印提示词预设",lbl_ai_pal:"AI 配色",lbl_ai_subject:"主题 / 内容",lbl_ai_edit_prompt:"编辑完整提示词（3D打印优化）",btn_ai_gen:"✨ 生成 3D 专用图稿",btn_ai_copy:"📋 复制提示词",drop_t:"拖放 PNG / JPG / WebP / SVG 或点击浏览",drop_s:"C++ 矢量轮廓 + Shapely + manifold3d · 100% 离线",lbl_orig:"原图",sec_col:"2. 色彩量化与耗材",btn_match:"🧵 匹配 Orca 耗材",lbl_ncolors:"颜色数 (2-20)",lbl_res:"细节 (px)",lbl_speck:"忽略噪点",lbl_rmbg:"自动去背景",lbl_bgtol:"背景容差",sec_geo:"3. 底板形状、模式、挂环与 NFC",lbl_backing:"底板形状（连接独立字母）",lbl_mode:"打印模式",lbl_size:"最长边 (mm)",lbl_keychain:"钥匙扣挂环",lbl_pocket:"NFC 标签 / 磁铁槽",btn_3mf:"⬇️ 导出多色 .3MF",btn_stl:"⬇️ 导出 .STL"},
+  ja:{sec_src:"1. 画像 / AIアート & ループ/NFC配置",btn_sample:"✨ サンプル試用",btn_save_png:"💾 PNG",btn_remove_img:"🗑️ 削除",tab_upload:"📁 画像アップロード",tab_ai:"✨ AIアートスタジオ",ai_cfg_hint:"プラグイン → 設定 でAPIを構成",lbl_ai_preset:"3D印刷プロンプトプリセット",lbl_ai_pal:"AIパレット",lbl_ai_subject:"テーマ / モチーフ",lbl_ai_edit_prompt:"完全なプロンプトを編集（3D印刷向け）",btn_ai_gen:"✨ 3D印刷用アートを生成",btn_ai_copy:"📋 プロンプトをコピー",drop_t:"PNG / JPG / WebP / SVG をドロップまたはクリック",drop_s:"C++ ベクター輪郭 + Shapely + manifold3d · 完全オフライン",lbl_orig:"元画像",sec_col:"2. 減色・フィラメント",btn_match:"🧵 Orcaフィラメント一致",lbl_ncolors:"色数 (2-20)",lbl_res:"解像度 (px)",lbl_speck:"ノイズ除去",lbl_rmbg:"背景を自動削除",lbl_bgtol:"背景しきい値",sec_geo:"3. ベース形状・モード・ループ・NFC",lbl_backing:"ベース形状（分離文字を連結）",lbl_mode:"印刷モード",lbl_size:"長辺 (mm)",lbl_keychain:"キーホルダーループ",lbl_pocket:"NFCタグ / 磁石ポケット",btn_3mf:"⬇️ マルチカラー .3MF 出力",btn_stl:"⬇️ .STL 出力"}
 };
 
 const RECIPES = {
@@ -1766,11 +2903,26 @@ function drawPlatePreview(){
       const r = Math.hypot(iw * 0.5, ih * 0.5) + bmargin;
       ctx.beginPath(); ctx.arc(cw * 0.5, ch * 0.5, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     } else {
-      ctx.shadowColor = bhex; ctx.shadowBlur = bmargin * 1.5;
-      for (let a = 0; a < 8; a++) {
-        const ang = a * Math.PI / 4;
-        ctx.drawImage(quantOff, ox + Math.cos(ang) * bmargin * 0.85, oy + Math.sin(ang) * bmargin * 0.85, iw, ih);
+      const sil = document.createElement("canvas");
+      sil.width = quantW; sil.height = quantH;
+      const sctx = sil.getContext("2d");
+      sctx.drawImage(quantOff, 0, 0);
+      sctx.globalCompositeOperation = "source-in";
+      sctx.fillStyle = bhex;
+      sctx.fillRect(0, 0, quantW, quantH);
+      const padB = Math.ceil(bmargin + 4);
+      const bw = Math.max(1, Math.ceil(iw + padB * 2)), bh = Math.max(1, Math.ceil(ih + padB * 2));
+      const bcv = document.createElement("canvas");
+      bcv.width = bw; bcv.height = bh;
+      const bctx = bcv.getContext("2d");
+      const steps = 24;
+      for (let a = 0; a < steps; a++) {
+        const ang = (a / steps) * Math.PI * 2;
+        bctx.drawImage(sil, padB + Math.cos(ang) * bmargin, padB + Math.sin(ang) * bmargin, iw, ih);
       }
+      bctx.drawImage(sil, padB, padB, iw, ih);
+      ctx.shadowColor = "rgba(15,23,42,0.45)"; ctx.shadowBlur = 5;
+      ctx.drawImage(bcv, ox - padB, oy - padB);
       ctx.shadowBlur = 0;
     }
     ctx.restore();
@@ -1969,37 +3121,84 @@ function renderColorRows(){
 }
 
 function sendCurrentImageForQuantize(){
-  const res = parseInt(document.getElementById("resPx").value, 10) || 160;
-  const nCols = Math.max(2, Math.min(20, parseInt(document.getElementById("nColors").value, 10) || 3));
+  const res = parseInt(document.getElementById("resPx").value, 10) || 200;
+  const nCols = Math.max(2, Math.min(20, parseInt(document.getElementById("nColors").value, 10) || 4));
+  const rmBg = document.getElementById("chkRemoveBg").checked;
+  const bgTol = parseFloat(document.getElementById("bgTol").value) || 24;
   let rgba_b64 = "", w = 0, h = 0;
   if (currentImgEl) {
-    const sc = Math.min(res / currentImgEl.naturalWidth, res / currentImgEl.naturalHeight, 1.0);
-    w = Math.max(16, Math.round(currentImgEl.naturalWidth * sc));
-    h = Math.max(16, Math.round(currentImgEl.naturalHeight * sc));
+    const nw = currentImgEl.naturalWidth || 1, nh = currentImgEl.naturalHeight || 1;
+    let sx = 0, sy = 0, sw = nw, sh = nh;
+    // Auto-trim empty background margin at higher resolution so subject fills the full quantization grid!
+    if (rmBg && nw >= 32 && nh >= 32) {
+      const scanMax = 512;
+      const ssc = Math.min(scanMax / nw, scanMax / nh, 1.0);
+      const cw = Math.max(32, Math.round(nw * ssc)), ch = Math.max(32, Math.round(nh * ssc));
+      const scv = document.createElement("canvas"); scv.width = cw; scv.height = ch;
+      const sctx = scv.getContext("2d"); sctx.drawImage(currentImgEl, 0, 0, cw, ch);
+      const sd = sctx.getImageData(0, 0, cw, ch).data;
+      const pxAt = (x, y) => { const k = (y * cw + x) * 4; return [sd[k], sd[k+1], sd[k+2], sd[k+3]]; };
+      const c0 = pxAt(0, 0), c1 = pxAt(cw-1, 0), c2 = pxAt(0, ch-1), c3 = pxAt(cw-1, ch-1);
+      const transparentBg = ((c0[3] < 128) + (c1[3] < 128) + (c2[3] < 128) + (c3[3] < 128)) >= 2;
+      const br = (c0[0]+c1[0]+c2[0]+c3[0])/4, bg = (c0[1]+c1[1]+c2[1]+c3[1])/4, bb = (c0[2]+c1[2]+c2[2]+c3[2])/4;
+      const tol2 = Math.max(12, bgTol) * Math.max(12, bgTol);
+      let x0 = cw, y0 = ch, x1 = -1, y1 = -1;
+      for (let y = 0; y < ch; y++) {
+        for (let x = 0; x < cw; x++) {
+          const k = (y * cw + x) * 4;
+          let isFg = false;
+          if (transparentBg) { isFg = sd[k+3] >= 128; }
+          else {
+            const dr = sd[k] - br, dg = sd[k+1] - bg, db = sd[k+2] - bb;
+            isFg = (sd[k+3] >= 128) && (0.299*dr*dr + 0.587*dg*dg + 0.114*db*db > tol2);
+          }
+          if (isFg) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        }
+      }
+      if (x1 > x0 + 8 && y1 > y0 + 8) {
+        const padX = Math.max(3, Math.round((x1 - x0) * 0.04));
+        const padY = Math.max(3, Math.round((y1 - y0) * 0.04));
+        x0 = Math.max(0, x0 - padX); y0 = Math.max(0, y0 - padY);
+        x1 = Math.min(cw - 1, x1 + padX); y1 = Math.min(ch - 1, y1 + padY);
+        sx = Math.floor(x0 / ssc); sy = Math.floor(y0 / ssc);
+        sw = Math.min(nw - sx, Math.ceil((x1 - x0 + 1) / ssc));
+        sh = Math.min(nh - sy, Math.ceil((y1 - y0 + 1) / ssc));
+      }
+    }
+    const sc = Math.min(res / sw, res / sh, 1.0);
+    w = Math.max(16, Math.round(sw * sc));
+    h = Math.max(16, Math.round(sh * sc));
     const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h;
-    const tctx = tmp.getContext("2d"); tctx.drawImage(currentImgEl, 0, 0, w, h);
+    const tctx = tmp.getContext("2d"); tctx.drawImage(currentImgEl, sx, sy, sw, sh, 0, 0, w, h);
     const idata = tctx.getImageData(0, 0, w, h).data;
     let bin = ""; for (let i = 0; i < idata.length; i += 8192) bin += String.fromCharCode.apply(null, idata.subarray(i, i + 8192));
     rgba_b64 = btoa(bin);
   }
-  sendMsg({ action: "quantize", w, h, res_px: res, rgba_b64, n_colors: nCols, remove_bg: document.getElementById("chkRemoveBg").checked, bg_tol: parseFloat(document.getElementById("bgTol").value) || 28, min_speck_px: parseInt(document.getElementById("minSpeck").value, 10) || 4 });
+  sendMsg({ action: "quantize", w, h, res_px: res, rgba_b64, n_colors: nCols, remove_bg: rmBg, bg_tol: bgTol, min_speck_px: parseInt(document.getElementById("minSpeck").value, 10) || 4 });
 }
 
+function loadImageDataUrl(dataUrl){
+  if (!dataUrl) return;
+  lastImageDataUrl = dataUrl;
+  const bSave = document.getElementById("btnSaveImg");
+  if (bSave) bSave.style.display = "inline-flex";
+  const bRem = document.getElementById("btnRemoveImg");
+  if (bRem) bRem.style.display = "inline-flex";
+  const img = new Image();
+  img.onload = () => {
+    currentImgEl = img;
+    const oc = document.getElementById("origCanvas"), octx = oc.getContext("2d");
+    octx.clearRect(0, 0, oc.width, oc.height);
+    const sc = Math.min(oc.width / img.naturalWidth, oc.height / img.naturalHeight);
+    octx.drawImage(img, (oc.width - img.naturalWidth * sc) * 0.5, (oc.height - img.naturalHeight * sc) * 0.5, img.naturalWidth * sc, img.naturalHeight * sc);
+    sendCurrentImageForQuantize();
+  };
+  img.src = dataUrl;
+}
 function loadFile(file){
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = ev => {
-    const img = new Image();
-    img.onload = () => {
-      currentImgEl = img;
-      const oc = document.getElementById("origCanvas"), octx = oc.getContext("2d");
-      octx.clearRect(0, 0, oc.width, oc.height);
-      const sc = Math.min(oc.width / img.naturalWidth, oc.height / img.naturalHeight);
-      octx.drawImage(img, (oc.width - img.naturalWidth * sc) * 0.5, (oc.height - img.naturalHeight * sc) * 0.5, img.naturalWidth * sc, img.naturalHeight * sc);
-      sendCurrentImageForQuantize();
-    };
-    img.src = ev.target.result;
-  };
+  reader.onload = ev => loadImageDataUrl(ev.target.result);
   reader.readAsDataURL(file);
 }
 
@@ -2023,16 +3222,35 @@ function onHostMessage(raw){
     } else { tip.style.display = "none"; }
     showStatus("✅ Ready: " + palette.length + " colors (" + quantW + "×" + quantH + " px · smooth C++ contours).", false);
   } else if (d.type === "export_ready" && d.ok) {
-    const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
-    const a = document.createElement("a"); a.href = url; a.download = d.filename;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    if (!d.saved_path && d.b64) {
+      const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
+      const a = document.createElement("a"); a.href = url; a.download = d.filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
     const m = d.meta || {};
-    let msg = "✅ Exported " + d.filename + " (" + (m.size_mm||[]).join("×") + " mm · " + m.parts + " parts · " + (m.tris||0).toLocaleString() + " tris · 0 open edges · " + m.engine + " · " + d.elapsed_ms + " ms)";
+    let msg = (d.saved_path ? "✅ Saved to " + d.saved_path : "✅ Exported " + d.filename) + " (" + (m.size_mm||[]).join("×") + " mm · " + m.parts + " parts · " + (m.tris||0).toLocaleString() + " tris · 0 open edges · " + m.engine + " · " + d.elapsed_ms + " ms)";
     if (d.pause_notices && d.pause_notices.length) msg += " | ⏸️ " + d.pause_notices.map(n => n.label).join(" · ");
     showStatus(msg, false);
+  } else if (d.type === "ai_config_result" && d.data) {
+    aiConfig = d.data;
+    renderAiProviderBadge();
+  } else if (d.type === "ai_image_result") {
+    const btn = document.getElementById("btnAiGen");
+    if (btn) { btn.disabled = false; btn.textContent = (I18N[document.getElementById("langSel").value] || I18N.en).btn_ai_gen; }
+    const res = d.data || {};
+    if (res.ok && res.data_url) {
+      const palSel = document.getElementById("selAiPalette").value;
+      const targetN = palSel === "2color" ? 2 : (palSel === "6color" ? 6 : 4);
+      document.getElementById("nColors").value = String(targetN);
+      document.getElementById("chkRemoveBg").checked = true;
+      setAiStatus("✅ " + (res.note || "Art generated!"), "ok");
+      loadImageDataUrl(res.data_url);
+    } else {
+      setAiStatus("⚠️ " + (res.error || "AI generation failed."), "err");
+    }
   } else if (d.type === "error") showStatus("⚠️ " + d.message, true);
 }
 if (window.orca && typeof window.orca.onMessage === "function") window.orca.onMessage(onHostMessage);
@@ -2056,7 +3274,7 @@ dz.ondragover = e => { e.preventDefault(); dz.style.borderColor = "#10b981"; };
 dz.ondragleave = () => { dz.style.borderColor = "#38bdf8"; };
 dz.ondrop = e => { e.preventDefault(); dz.style.borderColor = "#38bdf8"; loadFile(e.dataTransfer && e.dataTransfer.files[0]); };
 
-document.getElementById("btnSample").onclick = () => { currentImgEl = null; sendCurrentImageForQuantize(); };
+document.getElementById("btnSample").onclick = () => { currentImgEl = null; lastImageDataUrl = ""; const bs = document.getElementById("btnSaveImg"); if (bs) bs.style.display = "none"; const br = document.getElementById("btnRemoveImg"); if (br) br.style.display = "none"; const fiEl = document.getElementById("fileInput"); if (fiEl) fiEl.value = ""; sendCurrentImageForQuantize(); };
 document.getElementById("btnMatchFil").onclick = matchOrcaFilaments;
 ["nColors","resPx","minSpeck","chkRemoveBg","bgTol"].forEach(id => { document.getElementById(id).onchange = sendCurrentImageForQuantize; });
 ["backingShape","backingMargin","backingHex","keychainPos","sizeMm","pDiam","baseH","printMode"].forEach(id => {
@@ -2099,9 +3317,124 @@ if (typeof ResizeObserver !== "undefined") {
   if (_qc && _qc.parentElement) new ResizeObserver(_onRz).observe(_qc.parentElement);
 }
 
+function setAiStatus(msg, kind){
+  const el = document.getElementById("aiStatus");
+  if (!el) return;
+  if (!msg) { el.className = "ai-status"; el.textContent = ""; return; }
+  el.className = "ai-status " + (kind || "info");
+  el.textContent = msg;
+}
+function renderAiProviderBadge(){
+  const b = document.getElementById("aiProvBadge");
+  if (!b) return;
+  const pv = (aiConfig && aiConfig.ai_provider) || "cloudflare";
+  const md = (aiConfig && aiConfig.ai_model) || "";
+  const shortMd = md ? md.split("/").pop() : "default";
+  const names = { cloudflare:"Cloudflare AI", pollinations:"Pollinations", huggingface:"Hugging Face", gemini:"Google Gemini", openai:"OpenAI", ollama_image:"Local Ollama" };
+  const ready = pv === "ollama_image" ? true : (pv === "cloudflare" ? !!(aiConfig.has_api_key && aiConfig.has_account_id) : !!aiConfig.has_api_key);
+  b.textContent = (ready ? "⚡ " : "🔑 ") + (names[pv] || pv) + " · " + shortMd;
+}
+function buildAiPromptText(){
+  const pKey = document.getElementById("selAiPreset").value || "keychain_mascot";
+  const pal = document.getElementById("selAiPalette").value || "4color";
+  const subj = (document.getElementById("txtAiSubject").value || "").trim();
+  const preset = (AI_PROMPT_PRESETS && AI_PROMPT_PRESETS[pKey]) || { template: "{subject}", template_bw: "{subject}", placeholder: "" };
+  const tpl = (pal === "2color" && preset.template_bw) ? preset.template_bw : (preset.template || "{subject}");
+  if (pKey === "custom") return subj;
+  let out = tpl.replace(/\{subject\}/g, subj || "cute retro robot mascot");
+  if (pal === "6color") out = out.replace(/4-color/g, "6-color").replace(/ONLY 4/g, "ONLY 6");
+  return out;
+}
+function syncAiPromptFromControls(){
+  const pKey = document.getElementById("selAiPreset").value || "keychain_mascot";
+  const preset = (AI_PROMPT_PRESETS && AI_PROMPT_PRESETS[pKey]) || {};
+  const subjEl = document.getElementById("txtAiSubject");
+  if (subjEl && preset.placeholder) subjEl.placeholder = preset.placeholder;
+  if (pKey === "custom") {
+    const det = document.getElementById("aiPromptDetails");
+    if (det) det.open = true;
+  }
+  if (!aiPromptManual) {
+    document.getElementById("txtAiPrompt").value = buildAiPromptText();
+  }
+}
+(function initAiStudio(){
+  const sel = document.getElementById("selAiPreset");
+  if (sel && typeof AI_PROMPT_PRESETS === "object") {
+    Object.entries(AI_PROMPT_PRESETS).forEach(([k, v]) => {
+      const opt = document.createElement("option");
+      opt.value = k; opt.textContent = v.label || k;
+      sel.appendChild(opt);
+    });
+  }
+  const tUp = document.getElementById("tabSrcUpload"), tAi = document.getElementById("tabSrcAi");
+  const pUp = document.getElementById("uploadPane"), pAi = document.getElementById("aiPane");
+  tUp.onclick = () => { tUp.classList.add("active"); tAi.classList.remove("active"); pUp.style.display = "block"; pAi.classList.remove("show"); };
+  tAi.onclick = () => { tAi.classList.add("active"); tUp.classList.remove("active"); pUp.style.display = "none"; pAi.classList.add("show"); sendMsg({ action: "get_ai_config" }); };
+  document.getElementById("btnAiRefreshCfg").onclick = () => { sendMsg({ action: "get_ai_config" }); setAiStatus("🔄 Config refreshed.", "info"); };
+  document.getElementById("selAiPreset").onchange = () => { aiPromptManual = false; syncAiPromptFromControls(); };
+  document.getElementById("selAiPalette").onchange = () => { aiPromptManual = false; syncAiPromptFromControls(); };
+  document.getElementById("txtAiSubject").oninput = () => { aiPromptManual = false; syncAiPromptFromControls(); };
+  document.getElementById("txtAiPrompt").oninput = () => { aiPromptManual = true; };
+  document.getElementById("btnAiCopy").onclick = () => {
+    const txt = (document.getElementById("txtAiPrompt").value || "").trim() || buildAiPromptText();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => setAiStatus("📋 Prompt copied to clipboard!", "ok")).catch(() => setAiStatus("📋 Prompt ready in box above.", "info"));
+    } else {
+      setAiStatus("📋 Select & copy prompt from the box above.", "info");
+    }
+  };
+  document.getElementById("btnAiGen").onclick = () => {
+    const pKey = document.getElementById("selAiPreset").value || "keychain_mascot";
+    const subj = (document.getElementById("txtAiSubject").value || "").trim();
+    const rawPrompt = (document.getElementById("txtAiPrompt").value || "").trim();
+    const finalPrompt = aiPromptManual ? rawPrompt : (pKey === "custom" ? (rawPrompt || subj) : (subj ? buildAiPromptText() : rawPrompt));
+    if (!finalPrompt) {
+      setAiStatus("⚠️ Enter a Subject / Theme or paste a Custom Prompt first.", "err");
+      return;
+    }
+    const btn = document.getElementById("btnAiGen");
+    btn.disabled = true; btn.textContent = "⏳ Generating...";
+    setAiStatus("⏳ Generating 3D-ready artwork with " + ((aiConfig && aiConfig.ai_provider) || "AI") + "...", "info");
+    sendMsg({ action: "ai_generate_image", prompt: finalPrompt });
+  };
+  const bSave = document.getElementById("btnSaveImg");
+  if (bSave) {
+    bSave.onclick = () => {
+      if (!lastImageDataUrl) return;
+      const a = document.createElement("a");
+      a.href = lastImageDataUrl;
+      a.download = "orca_image_3mf_art.png";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      showStatus("💾 Downloaded PNG artwork.", false);
+    };
+  }
+  const bRem = document.getElementById("btnRemoveImg");
+  if (bRem) {
+    bRem.onclick = () => {
+      currentImgEl = null;
+      lastImageDataUrl = "";
+      const fiEl = document.getElementById("fileInput");
+      if (fiEl) fiEl.value = "";
+      const oc = document.getElementById("origCanvas");
+      if (oc) oc.getContext("2d").clearRect(0, 0, oc.width, oc.height);
+      if (bSave) bSave.style.display = "none";
+      bRem.style.display = "none";
+      setAiStatus("", "info");
+      sendCurrentImageForQuantize();
+      showStatus("🗑️ Image removed — ready for a new upload or AI generation.", false);
+    };
+  }
+  renderAiProviderBadge();
+  syncAiPromptFromControls();
+})();
+
 const ls = document.getElementById("langSel");
-ls.value = "__INIT_LANG__"; applyLang(ls.value);
-ls.onchange = () => applyLang(ls.value);
+let savedLang = "__INIT_LANG__";
+try { const stL = localStorage.getItem("orca_img3mf_lang"); if (stL && I18N[stL]) savedLang = stL; } catch(e){}
+ls.value = savedLang; applyLang(ls.value);
+ls.onchange = () => { applyLang(ls.value); try { localStorage.setItem("orca_img3mf_lang", ls.value); } catch(e){} };
+sendMsg({ action: "get_ai_config" });
 sendCurrentImageForQuantize();
 </script></body></html>
 """
@@ -2112,30 +3445,67 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 
 
 class OrcaImage3MFPageCapability(_PagesBase):
+    def __init__(self) -> None:
+        try:
+            super().__init__()
+        except Exception:
+            pass
+        Image3MFConfigStore.register(self)
     def get_name(self) -> str: return f"🎨 {PLUGIN_NAME}"
-    def get_ui(self) -> str: return Image3MFController.render_html()
-    def get_html(self) -> str: return Image3MFController.render_html()
+    def has_config_ui(self) -> bool: return True
+    def get_config_ui(self) -> str: return build_config_ui_html(self)
+    def get_default_config(self) -> Dict[str, Any]: return Image3MFConfigStore.default_config_dict()
+    def on_load(self) -> None: Image3MFConfigStore.load(self)
+    def get_ui(self) -> str:
+        Image3MFConfigStore.load(self)
+        return Image3MFController.render_html()
+    def get_html(self) -> str:
+        Image3MFConfigStore.load(self)
+        return Image3MFController.render_html()
     def on_message(self, raw: Any) -> None:
         d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         post_fn = (lambda m: self.post_message(json.dumps(m))) if hasattr(self, "post_message") else (lambda _m: None)
-        Image3MFController.handle_message(d, post_fn)
+        Image3MFController.handle_message(d, post_fn, cap=self)
 
 
 class OrcaImage3MFScriptCapability(_ScriptBase):
+    def __init__(self) -> None:
+        try:
+            super().__init__()
+        except Exception:
+            pass
+        Image3MFConfigStore.register(self)
     def get_name(self) -> str: return f"🎨 {PLUGIN_NAME}"
+    def has_config_ui(self) -> bool: return True
+    def get_config_ui(self) -> str: return build_config_ui_html(self)
+    def get_default_config(self) -> Dict[str, Any]: return Image3MFConfigStore.default_config_dict()
+    def on_load(self) -> None: Image3MFConfigStore.load(self)
     def on_unload(self) -> None: Image3MFController.close_dock()
+    def on_message(self, raw: Any) -> None:
+        d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        post_fn = (lambda m: self.post_message(json.dumps(m))) if hasattr(self, "post_message") else (lambda _m: None)
+        Image3MFController.handle_message(d, post_fn, cap=self)
     def execute(self) -> Any:
         if not orca:
             _run_self_test()
             return None
+        Image3MFConfigStore.load(self)
         Image3MFController.open_or_show_dock(self)
-        return orca.ExecutionResult.success("Orca Image to 3MF Studio ready.")
+        return orca.ExecutionResult.success(f"{PLUGIN_NAME} v{PLUGIN_VERSION} ready.")
 
 
 if orca and hasattr(orca, "plugin"):
     @orca.plugin
     class OrcaImage3MFPlugin(_PluginBase):
         def register_capabilities(self) -> None:
+            if hasattr(orca, "request_permissions"):
+                try:
+                    orca.request_permissions(
+                        network_http=list(_AI_DEFAULT_HOSTS),
+                        threading=True,
+                    )
+                except Exception:
+                    pass
             orca.register_capability(OrcaImage3MFScriptCapability)
             orca.register_capability(OrcaImage3MFPageCapability)
 

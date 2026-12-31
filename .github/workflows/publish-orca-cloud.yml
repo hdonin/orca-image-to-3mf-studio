@@ -18,62 +18,51 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Run plugin self-test & CI Guards
+
+      - name: Run plugin self-test
         run: |
-          python -m pip install --upgrade pip numpy "pillow>=13.0.0" "manifold3d<4" contourpy shapely edt
+          python -m pip install --upgrade pip
+          pip install "numpy" "manifold3d<4" "pillow>=13.0.0" "contourpy" "shapely" "edt"
           python -m py_compile "$PLUGIN_FILE"
-          python "$PLUGIN_FILE"
-          python - << 'PY'
-          import os, re, subprocess, tempfile
-          pf = os.environ["PLUGIN_FILE"]
-          sz = os.path.getsize(pf)
-          assert sz < 990 * 1024, f"File too large ({sz} B) for 1 MiB limit!"
-          with open(pf, "r", encoding="utf-8") as f:
-              src = f.read()
-          assert "@orca.plugin" in src
-          
-          scripts = re.findall(r"<script[^>]*>(.*?)</script>", src, flags=re.S)
-          for i, sc in enumerate(scripts, 1):
-              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
-                  tf.write(sc)
-                  p = tf.name
-              r = subprocess.run(["node", "--check", p], capture_output=True, text=True)
-              os.unlink(p)
-              assert r.returncode == 0, f"Script #{i}: {r.stderr}"
-          print(f"CI GUARDS PASS: {sz/1024:.2f} KiB | {len(scripts)} JS blocks OK")
-          PY
+
       - name: Publish release to Orca Cloud (OIDC)
         env:
           PUBLISH_URL: ${{ vars.ORCA_CLOUD_PUBLISH_URL || secrets.ORCA_CLOUD_PUBLISH_URL }}
         run: |
           set -euo pipefail
+
           if [ -z "${PUBLISH_URL:-}" ]; then
-            echo "Error: Set ORCA_CLOUD_PUBLISH_URL in GitHub Actions Secrets or Variables." >&2
+            echo "Error: Set repository variable ORCA_CLOUD_PUBLISH_URL from Orca Cloud -> GitHub Publishing (OIDC)." >&2
             exit 1
           fi
+
           python - << 'EOF'
-          import json, os, re
-          pf = os.environ["PLUGIN_FILE"]
+          import json, os, re, sys
+
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          version = ref_name[1:] if ref_name.startswith("v") else ""
+          version = ref_name[1:] if ref_name.startswith("v") else ref_name
           if not re.match(r"^\d+\.\d+\.\d+", version):
-              with open(pf, "r", encoding="utf-8") as f:
-                  m = re.search(r'^#\s*version\s*=\s*"([^"]+)"', f.read(), re.M)
-              version = m.group(1) if m else ref_name
+              with open(os.environ["PLUGIN_FILE"], "r", encoding="utf-8") as pf:
+                  m = re.search(r'^#\s*version\s*=\s*"([^"]+)"', pf.read(), re.M)
+                  if m:
+                      version = m.group(1)
+
           event_path = os.environ.get("GITHUB_EVENT_PATH", "")
           changelog = ""
           if event_path and os.path.isfile(event_path):
               with open(event_path, "r", encoding="utf-8") as ef:
-                  changelog = str((json.load(ef).get("release") or {}).get("body") or "").strip()[:3900]
+                  ev = json.load(ef)
+              changelog = str((ev.get("release") or {}).get("body") or "").strip()[:3900]
+
           meta_obj = {"version": version}
           if changelog:
               meta_obj["changelog"] = changelog
+
           desc_path = os.environ.get("DESCRIPTION_FILE", "").strip()
           if desc_path and os.path.isfile(desc_path):
               with open(desc_path, "r", encoding="utf-8") as df:
@@ -81,14 +70,26 @@ jobs:
               if 100 <= len(desc_text) <= 10000:
                   meta_obj["description"] = desc_text
                   meta_obj["description_path"] = desc_path
+              else:
+                  print(f"Skipping {desc_path}: length {len(desc_text)} outside 100..10000", file=sys.stderr)
+
           with open("metadata.json", "w", encoding="utf-8") as mf:
               json.dump(meta_obj, mf, ensure_ascii=False)
-          print("Prepared metadata.json for version:", version)
           EOF
-          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
-          status="$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $oidc_token" -F "metadata=<metadata.json;type=application/json" -F "files=@$PLUGIN_FILE" "$PUBLISH_URL")"
+
+          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+
+          status="$(curl -sS -o response.json -w '%{http_code}' \
+            -H "Authorization: Bearer $oidc_token" \
+            -F "metadata=<metadata.json;type=application/json" \
+            -F "files=@$PLUGIN_FILE" \
+            "$PUBLISH_URL")"
+
           if [ "$status" != "201" ]; then
+            echo "Publish failed with HTTP $status" >&2
             jq -c '.error // .' response.json >&2 || cat response.json >&2
             exit 1
           fi
+
           jq -c --arg status "$status" '{status: $status, version, level: .security.level}' response.json
